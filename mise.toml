@@ -88,6 +88,6 @@ depends = ["deck:image"]
 run = "packaging/linux/docker-run.sh packaging/linux/build.sh"
 
 [tasks."release:deck"]
-description = "Build and publish the Steam Deck release to GitHub (tag argument optional)"
+description = "Build and publish the Steam Deck release to GitHub (optional tag)"
 depends = ["deck:image"]
 run = "packaging/linux/release.sh"

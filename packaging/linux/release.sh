@@ -3,9 +3,17 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-TAG="${1:-v${VERSION}-deck}"
 if [ $# -gt 0 ]; then
+  TAG="$1"
   shift
+else
+  BASE="v${VERSION}-deck"
+  TAG="$BASE"
+  N=1
+  while [[ -n $(git ls-remote --tags origin "refs/tags/$TAG") ]]; do
+    TAG="${BASE}.${N}"
+    N=$((N + 1))
+  done
 fi
 COMMIT=$(git rev-parse HEAD)
 

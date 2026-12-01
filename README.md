@@ -84,7 +84,7 @@ self-contained.
 | `mise run dmg:macos` | `target/Nimbus-<version>-macos-arm64.dmg` (drag-to-Applications installer) |
 | `mise run release:macos` | build the DMG and publish GitHub release `v<version>` with generated notes (`--draft` / `--prerelease` pass through) |
 | `mise run deck:build` | Steam Deck (x86_64 Linux) release in Docker → `target/deck/` |
-| `mise run release:deck` | build and publish the Steam Deck tarball as a GitHub release (optional tag argument) |
+| `mise run release:deck` | build and publish the Steam Deck tarball as a GitHub release (optional tag; defaults to the next `v<version>-deck[.N]`) |
 | `mise run ffmpeg` / `setup` | Steam Deck build only: static FFmpeg (H.264 + VA-API); a no-op on macOS |
 
 Plain `cargo …` commands work too inside a mise-activated shell.
