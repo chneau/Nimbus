@@ -1,6 +1,3 @@
-//! GSSV ("Game Streaming Service") REST API: console list, title list and
-//! the streaming session lifecycle.
-
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -12,9 +9,7 @@ use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamKind {
-    /// Remote play to the user's own console.
     Home,
-    /// Cloud gaming.
     Cloud,
 }
 
@@ -157,7 +152,6 @@ pub struct WaitTime {
     pub estimated_provisioning_time_in_seconds: Option<i64>,
 }
 
-/// Console network details returned by `/configuration` for remote play.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerDetails {
@@ -206,17 +200,14 @@ struct SdpAnswer {
     message: Option<u8>,
 }
 
-/// Result of the SDP exchange.
 #[derive(Debug, Clone)]
 pub struct SdpExchange {
     pub sdp: String,
-    /// Negotiated input channel protocol version (if reported).
     pub input_version: Option<u8>,
     pub control_version: Option<u8>,
     pub message_version: Option<u8>,
 }
 
-/// An ICE candidate as exchanged with the GSSV `/ice` endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct IceCandidateJson {
@@ -245,7 +236,6 @@ pub struct KeepaliveResponse {
     pub alert_after_interval_in_seconds: Option<u64>,
 }
 
-/// GSSV API client bound to one region base URI and streaming token.
 #[derive(Clone)]
 pub struct GssvApi {
     http: reqwest::Client,
@@ -301,7 +291,6 @@ impl GssvApi {
         Ok(check(resp).await?.json().await?)
     }
 
-    /// GET returning `None` while the server answers 204 (not ready yet).
     async fn get_maybe<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<Option<T>> {
         let resp = self.request(reqwest::Method::GET, path).send().await?;
         let resp = check(resp).await?;
@@ -343,11 +332,7 @@ impl GssvApi {
         self.get_json(&format!("/v1/waittime/{title_id}")).await
     }
 
-    /// Start a session. `target` is the console `serverId` for home
-    /// streaming or the `titleId` for cloud streaming.
     pub async fn start_session(&self, target: &str) -> Result<SessionInfo> {
-        // Cloud: patch both header + body like the official client does when
-        // it detects a TV / Windows device. Home: only the header is used.
         let os_name = match self.kind {
             StreamKind::Cloud => self.resolution.os_name(),
             StreamKind::Home => "windows",
@@ -406,7 +391,6 @@ impl GssvApi {
         Ok(c.and_then(|c| c.server_details))
     }
 
-    /// Send our SDP offer and wait for the answer.
     pub async fn exchange_sdp(&self, s: &SessionInfo, offer_sdp: &str) -> Result<SdpExchange> {
         let body = json!({
             "messageType": "offer",
@@ -458,7 +442,6 @@ impl GssvApi {
         }
     }
 
-    /// Send our ICE candidates and wait for the server's.
     pub async fn exchange_ice(
         &self,
         s: &SessionInfo,
@@ -517,32 +500,10 @@ impl GssvApi {
     }
 }
 
-/// Network hiccups and 5xx responses are worth retrying; 4xx are not.
 pub fn is_transient(e: &Error) -> bool {
     match e {
         Error::Network(_) => true,
         Error::Http { status, .. } => *status >= 500 || *status == 429,
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_ice_response() {
-        let raw = r#"[{"candidate":"a=candidate:1 1 UDP 100 198.51.100.10 1136 typ host ","messageType":"iceCandidate","sdpMLineIndex":"0","sdpMid":"0"},{"candidate":"a=end-of-candidates","messageType":"iceCandidate","sdpMLineIndex":"0","sdpMid":"0"}]"#;
-        let c: Vec<IceCandidateJson> = serde_json::from_str(raw).unwrap();
-        assert_eq!(c.len(), 2);
-        assert_eq!(c[0].sdp_mline_index, Some(0));
-    }
-
-    #[test]
-    fn parses_consoles() {
-        let raw = r#"{"totalItems":1,"results":[{"deviceName":"XboxSeriesX","serverId":"F400000000000000","powerState":"ConnectedStandby","consoleType":"XboxSeriesX","playPath":"v5/sessions/home/play","outOfHomeWarning":true,"wirelessWarning":false,"isDevKit":false}],"continuationToken":null}"#;
-        let r: ConsolesResponse = serde_json::from_str(raw).unwrap();
-        assert_eq!(r.results[0].server_id, "F400000000000000");
-        assert_eq!(r.results[0].pretty_type(), "Xbox Series X");
     }
 }

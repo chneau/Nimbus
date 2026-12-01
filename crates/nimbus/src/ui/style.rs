@@ -50,7 +50,6 @@ pub fn apply(ctx: &egui::Context) {
         w.hovered.weak_bg_fill = Color32::from_rgb(52, 60, 56);
         w.hovered.bg_fill = Color32::from_rgb(52, 60, 56);
         w.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
-        // Keyboard / controller focus uses the "active" style: make it loud.
         w.active.weak_bg_fill = ACCENT;
         w.active.bg_fill = ACCENT;
         w.active.bg_stroke = Stroke::new(2.5, Color32::WHITE);

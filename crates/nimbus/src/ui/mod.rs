@@ -1,10 +1,3 @@
-//! The UI / render thread.
-//!
-//! Owns wgpu + egui + the app state. Rendering is event driven: a frame is
-//! drawn when a new video picture is decoded, when input arrives or when egui
-//! asks for it — never on a fixed timer while streaming, so presenting never
-//! delays the next video frame.
-
 pub mod app;
 pub mod images;
 pub mod style;
@@ -87,9 +80,6 @@ fn key_tap(events: &mut Vec<Event>, key: Key) {
     }
 }
 
-/// Controller navigation: directional moves are applied inside the next UI
-/// pass (egui resolves focus moves at the end of a pass); activate / back
-/// become key taps.
 fn apply_nav(app: &mut App, nav: NavAction, events: &mut Vec<Event>) {
     let dir = match nav {
         NavAction::Up => Some(FocusDirection::Up),
@@ -150,8 +140,6 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
     let mut pending_pic: Option<DecodedPicture> = None;
     let mut text_input_active = false;
     let mut present_pref = app.settings.present;
-    // Debug automation: NIMBUS_SCREENSHOT=<path>[,<seconds>] saves a PNG of the
-    // window after the given delay; NIMBUS_EXIT_AFTER=<seconds> quits.
     let mut screenshot: Option<(std::path::PathBuf, Instant)> =
         std::env::var("NIMBUS_SCREENSHOT").ok().map(|v| {
             let mut it = v.splitn(2, ',');
@@ -159,29 +147,6 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             let secs: f32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(3.0);
             (path, Instant::now() + Duration::from_secs_f32(secs))
         });
-    // Debug automation: NIMBUS_TEST_NAV=down,down,right,activate replays
-    // controller navigation (one action every 400 ms after 1.5 s).
-    let mut test_nav: std::collections::VecDeque<NavAction> = std::env::var("NIMBUS_TEST_NAV")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|a| match a.trim() {
-            "up" => Some(NavAction::Up),
-            "down" => Some(NavAction::Down),
-            "left" => Some(NavAction::Left),
-            "right" => Some(NavAction::Right),
-            "activate" | "a" => Some(NavAction::Activate),
-            "back" | "b" => Some(NavAction::Back),
-            "lb" => Some(NavAction::PrevTab),
-            "rb" => Some(NavAction::NextTab),
-            "wait" => Some(NavAction::Secondary),
-            _ => None,
-        })
-        .collect();
-    let mut test_nav_at = Instant::now() + Duration::from_millis(1500);
-    let exit_at = std::env::var("NIMBUS_EXIT_AFTER")
-        .ok()
-        .and_then(|s| s.parse::<f32>().ok())
-        .map(|s| Instant::now() + Duration::from_secs_f32(s));
 
     'outer: loop {
         let now = Instant::now();
@@ -240,21 +205,8 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             }
         }
 
-        if !test_nav.is_empty() {
-            if Instant::now() >= test_nav_at {
-                if let Some(n) = test_nav.pop_front() {
-                    // "wait" (mapped to Secondary) is a pause in the script.
-                    if n != NavAction::Secondary {
-                        tracing::info!(?n, "test nav");
-                        navs.push(n);
-                    }
-                }
-                test_nav_at = Instant::now() + Duration::from_millis(400);
-            }
-            timeout_hint(&mut next_repaint, test_nav_at);
-        }
         app.update(&ctx);
-        if app.quit || exit_at.is_some_and(|t| Instant::now() >= t) {
+        if app.quit {
             break;
         }
         if let Some((path, at)) = &screenshot {
@@ -318,7 +270,6 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
 
         let output = ctx.run_ui(raw, |ui| views::draw(&mut app, ui));
 
-        // Platform integration.
         let wants_text = output.platform_output.ime.is_some();
         if wants_text != text_input_active {
             text_input_active = wants_text;

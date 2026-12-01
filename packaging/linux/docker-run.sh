@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Run a script inside the Linux build container (x86_64, like the Steam Deck).
-# Toolchains, cargo caches and build output live in named volumes; the repo is
-# mounted at /src so results (target/deck, .deps/) land in the working tree.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 exec docker run --rm --platform linux/amd64 \

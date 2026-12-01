@@ -1,13 +1,7 @@
-//! When linking the static FFmpeg built by `scripts/build-ffmpeg.sh`
-//! (`FFMPEG_DIR`), also link the system libraries / frameworks it depends on
-//! (VideoToolbox & co. on macOS, libva / libdrm on Linux). FFmpeg records them
-//! in its pkg-config files (`Libs:` for static builds, `Libs.private:` for
-//! shared ones).
 use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
-    // FFmpeg is only used on Linux (Steam Deck); macOS uses VideoToolbox.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }
@@ -36,11 +30,9 @@ fn main() {
                         .next()
                         .map(|f| format!("cargo:rustc-link-lib=framework={f}"))
                 } else if let Some(l) = t.strip_prefix("-l") {
-                    // Our own static libs are linked by ffmpeg-sys-next.
                     (!l.starts_with("av") && !l.starts_with("sw"))
                         .then(|| format!("cargo:rustc-link-lib={l}"))
                 } else {
-                    // FFmpeg's own lib dir is already on the search path.
                     t.strip_prefix("-L")
                         .filter(|p| !p.starts_with(dir.as_str()) && !p.starts_with("${"))
                         .map(|p| format!("cargo:rustc-link-search=native={p}"))

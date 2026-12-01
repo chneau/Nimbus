@@ -1,6 +1,3 @@
-//! Messages and state shared between the main (window) thread and the UI /
-//! render thread.
-
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use parking_lot::Mutex;
@@ -9,7 +6,6 @@ use xcloud::stream::StreamHandle;
 
 use crate::gamepad::PadEvent;
 
-/// Main thread → UI thread.
 #[derive(Debug, Clone)]
 pub enum UiMsg {
     Input(UiInput),
@@ -43,7 +39,6 @@ pub enum UiInput {
     Focus(bool),
 }
 
-/// Controller-driven UI navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavAction {
     Up,
@@ -57,25 +52,21 @@ pub enum NavAction {
     Secondary,
 }
 
-/// UI thread → main thread.
 #[derive(Debug, Clone)]
 pub enum MainMsg {
     SetFullscreen(bool),
     ToggleFullscreen,
     TextInput(bool),
     ShowCursor(bool),
-    /// Tap the Xbox (Nexus) button on controller 1.
     PressNexus,
     Quit,
 }
 
-/// Everything that wakes the main thread's event loop.
 pub enum AppEvent {
     Main(MainMsg),
     Pad(PadEvent),
 }
 
-/// Sends [`MainMsg`]s to the main thread, waking its event loop right away.
 #[derive(Clone)]
 pub struct MainTx(pub EventLoopProxy<AppEvent>);
 
@@ -86,9 +77,7 @@ impl MainTx {
 }
 
 pub struct Shared {
-    /// Set while a stream is live; gamepad input goes straight to it.
     pub stream: Mutex<Option<StreamHandle>>,
-    /// Overlay menu open: controller drives the UI instead of the game.
     pub menu_open: AtomicBool,
     deadzone_bits: AtomicU32,
 }
@@ -110,7 +99,6 @@ impl Shared {
         self.deadzone_bits.store(v.to_bits(), Ordering::Relaxed);
     }
 
-    /// Stream handle if input should currently go to the game.
     pub fn game_input(&self) -> Option<StreamHandle> {
         if self.menu_open.load(Ordering::Relaxed) {
             return None;

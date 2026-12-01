@@ -1,6 +1,3 @@
-//! Application state machine (runs on the UI thread). All network work is
-//! done on a tokio runtime and reported back through [`Backend`] messages.
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,7 +43,6 @@ pub struct CloudGame {
 pub struct CloudLibrary {
     pub offering: Offering,
     pub region: String,
-    /// All regions the account may use (for the settings picker).
     pub regions: Vec<String>,
     pub base_uri: String,
     pub games: Vec<CloudGame>,
@@ -138,9 +134,7 @@ pub struct ActiveStream {
     present_times: VecDeque<Instant>,
     pub fps: f32,
     pub latency_ms: f32,
-    /// First packet → decoder input (frame assembly + queueing).
     pub queue_ms: f32,
-    /// Decoded → presented (upload + render + present).
     pub render_ms: f32,
     stats_ticks: u64,
     pub first_frame: Option<Instant>,
@@ -177,9 +171,7 @@ pub struct App {
     pub quit: bool,
     pub renderer_info: String,
     pub request_focus_reset: bool,
-    /// Frames since the focus reset was requested (0 = not started).
     pub focus_reset_frames: u32,
-    /// Controller focus moves to apply during the next UI pass.
     pub pending_focus_moves: Vec<egui::FocusDirection>,
 }
 
@@ -288,8 +280,6 @@ impl App {
         }
     }
 
-    // ----------------------------------------------------------------- auth
-
     pub fn begin_login(&mut self) {
         self.screen = Screen::Login(LoginState::Requesting);
         let auth = Auth::new(self.http.clone());
@@ -311,7 +301,6 @@ impl App {
                 let token = auth.device_code_login(&code).await?;
                 let acc = Account::from_login(auth.clone(), Some(&path), token)?;
                 acc.persist().await?;
-                // Validate the whole chain once (and fetch the gamertag).
                 acc.web_xsts().await?;
                 Ok::<_, xcloud::Error>(Arc::new(acc))
             }
@@ -330,8 +319,6 @@ impl App {
         self.cloud = Load::NotLoaded;
         self.screen = Screen::Login(LoginState::Idle);
     }
-
-    // ----------------------------------------------------------- libraries
 
     pub fn refresh_all(&mut self) {
         self.refresh_consoles();
@@ -543,8 +530,6 @@ impl App {
         });
     }
 
-    // ------------------------------------------------------------- streams
-
     pub fn start_stream(&mut self, target: StreamTarget) {
         if self.stream.is_some() {
             return;
@@ -689,7 +674,6 @@ impl App {
         });
     }
 
-    /// Stop the current stream (user action or disconnect).
     pub fn end_stream(&mut self, reason: Option<String>) {
         let Some(mut s) = self.stream.take() else {
             return;
@@ -710,7 +694,6 @@ impl App {
                 let _ = api.stop(&info).await;
             }
         });
-        // Join pipeline threads off the UI thread.
         let video = s.video.take();
         let audio = s.audio.take();
         std::thread::spawn(move || {
@@ -730,12 +713,10 @@ impl App {
         if let Some(r) = reason {
             self.toast(r);
         }
-        // Console power state / recent titles likely changed.
         self.consoles = Load::NotLoaded;
         self.refresh_consoles();
     }
 
-    /// Synchronously stop any stream (app exit).
     pub fn shutdown(&mut self) {
         let Some(mut s) = self.stream.take() else {
             return;
@@ -767,7 +748,6 @@ impl App {
         s.video.as_ref()?.mailbox.take()
     }
 
-    /// Called after a picture has been presented.
     pub fn on_presented(&mut self, pic: &DecodedPicture, presented: Instant) {
         let Some(s) = self.stream.as_mut() else {
             return;
@@ -834,10 +814,6 @@ impl App {
         self.shared.set_deadzone(self.settings.deadzone);
     }
 
-    // ------------------------------------------------------------ updates
-
-    /// Handle a controller navigation action at the app level. Returns true
-    /// if consumed (otherwise it is forwarded to egui focus navigation).
     pub fn on_nav(&mut self, nav: NavAction) -> bool {
         match (&self.screen, nav) {
             (Screen::Home, NavAction::PrevTab | NavAction::NextTab) => {
@@ -897,7 +873,6 @@ impl App {
                 if !base.is_empty() {
                     self.home_base = Some(base);
                 }
-                // Debug automation: NIMBUS_AUTOSTREAM=home starts the first console.
                 if std::env::var("NIMBUS_AUTOSTREAM").as_deref() == Ok("home")
                     && self.stream.is_none()
                     && self.next_stream_id == 1
@@ -964,7 +939,6 @@ impl App {
                         if let Some(s) = self.stream.as_mut() {
                             s.task = None;
                             *self.shared.stream.lock() = Some(session.handle.clone());
-                            // Announce extra controllers already plugged in.
                             for (slot, _) in self.gamepads.iter().filter(|(s, _)| *s != 0) {
                                 session.handle.send(Command::GamepadConnected(*slot, true));
                             }
@@ -1000,8 +974,6 @@ impl App {
                 StreamEvent::VideoSize { width, height } => {
                     s.server_video_size = Some((width, height))
                 }
-                // No rumble support (the controller backend can't drive it
-                // on macOS).
                 StreamEvent::Rumble(_) => {}
                 StreamEvent::Dialog(d) => {
                     s.dialog = Some(d);

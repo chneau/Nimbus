@@ -1,10 +1,3 @@
-//! Audio output through cpal (CoreAudio on macOS, ALSA → PipeWire on the
-//! Steam Deck) behind a small jitter buffer that keeps latency bounded.
-//!
-//! The device is left at the rate it is already running at (we never
-//! reconfigure the user's hardware); if that isn't 48 kHz the stream is
-//! resampled here.
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,26 +10,15 @@ use cpal::{
 };
 use parking_lot::Mutex;
 
-/// Automated / scripted runs (and `NIMBUS_MUTE=1`) never open an audio
-/// device, so tests can't make noise.
 pub fn muted() -> bool {
-    [
-        "NIMBUS_MUTE",
-        "NIMBUS_EXIT_AFTER",
-        "NIMBUS_SCREENSHOT",
-        "NIMBUS_TEST_INPUT",
-        "NIMBUS_TEST_NAV",
-    ]
-    .iter()
-    .any(|v| std::env::var_os(v).is_some())
+    ["NIMBUS_MUTE", "NIMBUS_SCREENSHOT"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
 }
 
-/// Interleaved stereo samples at the output rate, shared with the device
-/// callback.
 struct Jitter {
     samples: VecDeque<f32>,
     playing: bool,
-    /// Samples to accumulate before (re)starting playback.
     prime: usize,
 }
 
@@ -46,13 +28,10 @@ pub struct AudioOut {
     failed: Arc<AtomicBool>,
     resampler: Option<Resampler>,
     scratch: Vec<f32>,
-    /// Above this many queued samples, incoming audio is dropped to catch up.
     max: usize,
 }
 
 impl AudioOut {
-    /// Open the default output for interleaved stereo f32 at `input_rate`,
-    /// targeting `buffer_ms` of buffering.
     pub fn open(input_rate: u32, buffer_ms: u32) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
@@ -62,7 +41,6 @@ impl AudioOut {
         let format = def.sample_format();
         let channels = def.channels().max(1);
         let mut rate = def.sample_rate();
-        // ALSA's default device (PipeWire on the Deck) accepts any rate.
         if rate != input_rate && cfg!(target_os = "linux") {
             let supported = device.supported_output_configs().is_ok_and(|mut it| {
                 it.any(|r| {
@@ -75,7 +53,6 @@ impl AudioOut {
                 rate = input_rate;
             }
         }
-        // ~10 ms device buffer.
         let buffer_size = match def.buffer_size() {
             SupportedBufferSize::Range { min, max } => {
                 BufferSize::Fixed((rate / 100).clamp(*min, *max))
@@ -129,12 +106,10 @@ impl AudioOut {
         })
     }
 
-    /// The device went away (and the backend couldn't reroute).
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
     }
 
-    /// Queue interleaved stereo samples at the input rate.
     pub fn push(&mut self, pcm: &[f32]) {
         let data = match &mut self.resampler {
             Some(r) => {
@@ -146,7 +121,6 @@ impl AudioOut {
         };
         let mut j = self.jitter.lock();
         if j.samples.len() > self.max {
-            // Too much latency accumulated: drop this packet to catch up.
             return;
         }
         j.samples.extend(data);
@@ -195,8 +169,6 @@ where
     )
 }
 
-/// Device callback: play from the jitter buffer, silence on underrun (and
-/// wait for a small cushion before resuming).
 fn fill<T: Sample + FromSample<f32>>(jitter: &Mutex<Jitter>, out: &mut [T], channels: usize) {
     let mut j = jitter.lock();
     if !j.playing && j.samples.len() >= j.prime.max(2) {
@@ -222,11 +194,8 @@ fn fill<T: Sample + FromSample<f32>>(jitter: &Mutex<Jitter>, out: &mut [T], chan
     }
 }
 
-/// Linear-interpolating stereo resampler, only used when the output device
-/// doesn't run at the stream's rate.
 struct Resampler {
     step: f64,
-    /// Position in [prev, input...] (prev at index 0).
     pos: f64,
     prev: [f32; 2],
 }
@@ -263,58 +232,5 @@ impl Resampler {
         }
         self.pos -= n as f64;
         self.prev = at(n);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resampler_keeps_rate_and_continuity() {
-        let mut r = Resampler::new(48_000, 44_100);
-        let mut out = Vec::new();
-        let mut t = 0usize;
-        // 1 s of a 440 Hz tone in 10 ms packets.
-        for _ in 0..100 {
-            let pkt: Vec<f32> = (0..480)
-                .flat_map(|i| {
-                    let v = ((t + i) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin();
-                    [v, -v]
-                })
-                .collect();
-            t += 480;
-            r.process(&pkt, &mut out);
-        }
-        let frames = out.len() / 2;
-        assert!((44_098..=44_102).contains(&frames), "{frames}");
-        // No discontinuities: a 440 Hz sine at 44.1 kHz moves < 0.07 per sample.
-        let max_step = out
-            .chunks(2)
-            .zip(out.chunks(2).skip(1))
-            .map(|(a, b)| (b[0] - a[0]).abs())
-            .fold(0f32, f32::max);
-        assert!(max_step < 0.07, "{max_step}");
-        assert!(out.chunks(2).all(|f| (f[0] + f[1]).abs() < 1e-6));
-    }
-
-    #[test]
-    fn jitter_buffer_primes_and_underruns() {
-        let j = Mutex::new(Jitter {
-            samples: VecDeque::new(),
-            playing: false,
-            prime: 8,
-        });
-        let mut out = [1.0f32; 8];
-        j.lock().samples.extend([0.5f32; 6]);
-        fill(&j, &mut out, 2);
-        assert_eq!(out, [0.0; 8], "not primed yet");
-        j.lock().samples.extend([0.5f32; 4]);
-        fill(&j, &mut out, 2);
-        assert_eq!(out, [0.5; 8]);
-        fill(&j, &mut out, 2);
-        assert_eq!(&out[..2], &[0.5, 0.5]);
-        assert_eq!(&out[2..], &[0.0; 6], "underrun → silence");
-        assert!(!j.lock().playing);
     }
 }

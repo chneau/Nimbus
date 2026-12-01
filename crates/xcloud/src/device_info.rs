@@ -1,14 +1,3 @@
-//! `X-MS-Device-Info` header generation.
-//!
-//! The streaming backend picks the stream resolution / bitrate tier from the
-//! reported client OS. Known mapping (also used by Better xCloud):
-//!
-//! | osName    | result                         |
-//! |-----------|--------------------------------|
-//! | `android` | 720p                           |
-//! | `windows` | 1080p                          |
-//! | `tizen`   | 1080p with a higher bitrate    |
-
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -18,7 +7,6 @@ pub enum Resolution {
     P720,
     #[serde(rename = "1080p")]
     P1080,
-    /// 1080p, high bitrate profile.
     #[serde(rename = "1080p-hq")]
     #[default]
     P1080Hq,

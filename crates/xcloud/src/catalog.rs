@@ -1,5 +1,3 @@
-//! Game Pass catalog: titles, artwork.
-
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -50,7 +48,6 @@ pub struct Product {
 }
 
 impl Product {
-    /// Square-ish artwork, preferring the tile.
     pub fn tile_url(&self) -> Option<String> {
         self.image_tile
             .as_ref()
@@ -72,7 +69,6 @@ struct ProductsResponse {
     products: HashMap<String, Product>,
 }
 
-/// Resolve product ids to catalog entries (batched by 100).
 pub async fn products(
     http: &reqwest::Client,
     market: &str,

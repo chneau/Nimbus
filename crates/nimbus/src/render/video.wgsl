@@ -1,11 +1,9 @@
-// YUV (NV12 / I420) → RGB with optional contrast-adaptive sharpening on luma.
-
 struct Params {
-    texel: vec2<f32>,      // 1 / luma texture size
-    sharpness: f32,        // 0..1
-    plane_layout: u32,     // 0 = NV12, 1 = I420
+    texel: vec2<f32>,
+    sharpness: f32,
+    plane_layout: u32,
     full_range: u32,
-    matrix: u32,           // 0 = BT.601, 1 = BT.709
+    matrix: u32,
     _pad0: u32,
     _pad1: u32,
 };
@@ -23,7 +21,6 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-    // Full-screen triangle.
     let x = f32((i << 1u) & 2u);
     let y = f32(i & 2u);
     var out: VsOut;
@@ -41,8 +38,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var y = luma(in.uv);
 
     if (p.sharpness > 0.0) {
-        // AMD FidelityFX CAS-style: sharpen less where local contrast is
-        // already high (avoids halos on the compression edges).
         let n = luma(in.uv + vec2<f32>(0.0, -p.texel.y));
         let s = luma(in.uv + vec2<f32>(0.0, p.texel.y));
         let e = luma(in.uv + vec2<f32>(p.texel.x, 0.0));

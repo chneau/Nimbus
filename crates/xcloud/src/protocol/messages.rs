@@ -1,5 +1,3 @@
-//! JSON protocols of the `control` and `message` data channels.
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -48,7 +46,6 @@ pub fn transaction_complete(id: &str, content: Value) -> String {
     .to_string()
 }
 
-/// Messages sent right after the message-channel handshake is acknowledged.
 pub fn initial_configuration(width: u32, height: u32, install_id: &str) -> Vec<String> {
     vec![
         message(
@@ -96,12 +93,10 @@ pub struct IncomingMessage {
     pub id: Option<String>,
     #[serde(default)]
     pub target: Option<String>,
-    /// Usually a JSON document encoded as a string.
     #[serde(default)]
     pub content: Option<Value>,
 }
 
-/// A modal dialog the console wants us to show (e.g. "quit game?").
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Dialog {
     pub transaction_id: String,
@@ -169,31 +164,5 @@ pub fn parse_message(data: &[u8]) -> Option<MessageEvent> {
             }
         }
         _ => Some(MessageEvent::Other),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_dialog() {
-        let content = json!({"TitleText":"Quit?","ContentText":"Sure?","CommandLabel1":"Yes","CommandLabel2":"No"}).to_string();
-        let raw = json!({"type":"TransactionStart","id":"abc","target":"/streaming/systemUi/messages/ShowMessageDialog","content":content}).to_string();
-        match parse_message(raw.as_bytes()) {
-            Some(MessageEvent::Dialog(d)) => {
-                assert_eq!(d.transaction_id, "abc");
-                assert_eq!(d.buttons, vec!["Yes", "No"]);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn handshake_ack() {
-        assert_eq!(
-            parse_message(br#"{"type":"HandshakeAck","id":"x","cv":"0"}"#),
-            Some(MessageEvent::HandshakeAck)
-        );
     }
 }

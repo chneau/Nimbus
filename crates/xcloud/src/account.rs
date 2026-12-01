@@ -1,6 +1,3 @@
-//! Signed-in account: persists the MSA refresh token and lazily derives /
-//! caches every downstream token (XBL user, XSTS, GSSV).
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -36,14 +33,12 @@ pub struct Account {
 }
 
 impl Account {
-    /// Load a previously saved account, if any.
     pub fn load(auth: Auth, path: &Path) -> Option<Self> {
         let data = std::fs::read(path).ok()?;
         let stored: StoredAccount = serde_json::from_slice(&data).ok()?;
         Some(Self::new(auth, Some(path.to_owned()), stored))
     }
 
-    /// Create from a fresh login and persist it.
     pub fn from_login(auth: Auth, path: Option<&Path>, msa: MsaToken) -> Result<Self> {
         let acc = Self::new(
             auth,
@@ -103,8 +98,6 @@ impl Account {
         }
     }
 
-    /// Valid MSA access token, refreshing (and persisting the rotated
-    /// refresh token) when needed.
     pub async fn msa_access_token(&self) -> Result<String> {
         let mut stored = self.stored.lock().await;
         if !stored.msa.is_fresh() {
@@ -149,7 +142,6 @@ impl Account {
         Ok(t)
     }
 
-    /// XSTS token for regular Xbox Live web APIs (profile, achievements...).
     pub async fn web_xsts(&self) -> Result<XblToken> {
         if let Some(t) = self
             .cache
@@ -175,7 +167,6 @@ impl Account {
         Ok(t)
     }
 
-    /// Remote-play (xHome) GSSV token.
     pub async fn xhome_token(&self) -> Result<StreamToken> {
         if let Some(t) = self
             .cache
@@ -193,9 +184,6 @@ impl Account {
         Ok(t)
     }
 
-    /// Cloud gaming GSSV token: Game Pass Ultimate first, falling back to
-    /// the free-to-play offering. `None` when xCloud is not available for
-    /// this account / country.
     pub async fn xcloud_token(&self) -> Result<Option<(Offering, StreamToken)>> {
         {
             let cache = self.cache.lock().await;
@@ -227,15 +215,12 @@ impl Account {
         Ok(None)
     }
 
-    /// Transfer token for `/connect` on cloud sessions.
     pub async fn transfer_token(&self) -> Result<String> {
-        // Make sure the refresh token is still valid first.
         self.msa_access_token().await?;
         let refresh = self.stored.lock().await.msa.refresh_token.clone();
         self.auth.transfer_token(&refresh).await
     }
 
-    /// Drop cached derived tokens (e.g. after a 401).
     pub async fn invalidate(&self) {
         *self.cache.lock().await = Cache::default();
     }

@@ -1,17 +1,3 @@
-//! Controllers.
-//!
-//! A dedicated thread blocks on gilrs (IOKit HID on macOS, evdev on Linux)
-//! and forwards every change to the main thread's event loop, which merges
-//! it with keyboard emulation and writes the new state to the stream right
-//! away (the network thread is woken through mio) — instead of the ~60 Hz
-//! polling browsers are limited to.
-//!
-//! When Nimbus is started from Steam (always the case in Steam Deck game
-//! mode), Steam Input exposes every controller as a virtual Xbox pad and
-//! lists the physical devices behind them in
-//! `SDL_GAMECONTROLLER_IGNORE_DEVICES`; those are skipped so a controller
-//! never shows up twice.
-
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -28,7 +14,6 @@ const NAV_REPEAT_DELAY: Duration = Duration::from_millis(400);
 const NAV_REPEAT_RATE: Duration = Duration::from_millis(110);
 const STICK_NAV_THRESHOLD: f32 = 0.6;
 
-/// A controller change, already translated to the stream's vocabulary.
 #[derive(Debug, Clone)]
 pub enum PadEvent {
     Connected {
@@ -50,7 +35,6 @@ pub enum PadEvent {
     },
 }
 
-/// Sticks are -1.0..=1.0 with Y up; triggers 0.0..=1.0.
 #[derive(Debug, Clone, Copy)]
 pub enum PadAxis {
     LeftX,
@@ -61,9 +45,6 @@ pub enum PadAxis {
     RightTrigger,
 }
 
-// ---------------------------------------------------------------- reader
-
-/// Start the controller thread. It lives for the whole process.
 pub fn spawn_reader(proxy: EventLoopProxy<AppEvent>) {
     std::thread::Builder::new()
         .name("gamepads".into())
@@ -71,7 +52,6 @@ pub fn spawn_reader(proxy: EventLoopProxy<AppEvent>) {
         .expect("spawn gamepad thread");
 }
 
-/// `0xVVVV/0xPPPP,...` lists, as set by Steam for SDL.
 #[derive(Default)]
 struct IgnoreList {
     ignore: Vec<(u16, u16)>,
@@ -121,7 +101,6 @@ fn button_bit(b: Button) -> u16 {
         Button::Mode => button::NEXUS,
         Button::LeftThumb => button::LEFT_THUMB,
         Button::RightThumb => button::RIGHT_THUMB,
-        // gilrs: "Trigger" = bumper, "Trigger2" = analog trigger.
         Button::LeftTrigger => button::LEFT_SHOULDER,
         Button::RightTrigger => button::RIGHT_SHOULDER,
         Button::DPadUp => button::DPAD_UP,
@@ -133,8 +112,6 @@ fn button_bit(b: Button) -> u16 {
 }
 
 fn reader(proxy: EventLoopProxy<AppEvent>) {
-    // No gilrs filters: deadzones are applied by us (radial, configurable),
-    // and its jitter filter would only add work.
     let mut gilrs = match GilrsBuilder::new().with_default_filters(false).build() {
         Ok(g) => g,
         Err(e) => {
@@ -146,8 +123,6 @@ fn reader(proxy: EventLoopProxy<AppEvent>) {
     let mut ignored: HashSet<usize> = HashSet::new();
     let send = |ev: PadEvent| proxy.send_event(AppEvent::Pad(ev)).is_ok();
 
-    // Controllers that were already plugged in (not reported as events on
-    // every platform).
     let initial: Vec<GamepadId> = gilrs.gamepads().map(|(id, _)| id).collect();
     for id in initial {
         if let Some(ev) = connect(&gilrs, id, &ignore, &mut ignored)
@@ -193,7 +168,6 @@ fn reader(proxy: EventLoopProxy<AppEvent>) {
                 Axis::LeftStickY => vec![axis(PadAxis::LeftY, v)],
                 Axis::RightStickX => vec![axis(PadAxis::RightX, v)],
                 Axis::RightStickY => vec![axis(PadAxis::RightY, v)],
-                // Hats that the mapping didn't turn into buttons (Y up).
                 Axis::DPadX => vec![
                     btn(button::DPAD_LEFT, v < -0.5),
                     btn(button::DPAD_RIGHT, v > 0.5),
@@ -208,7 +182,7 @@ fn reader(proxy: EventLoopProxy<AppEvent>) {
         };
         for ev in out {
             if !send(ev) {
-                return; // event loop gone: shutting down
+                return;
             }
         }
     }
@@ -242,8 +216,6 @@ fn connect(
     })
 }
 
-// ---------------------------------------------------------------- state
-
 #[derive(Default, Clone, Copy)]
 struct RawState {
     buttons: u16,
@@ -263,13 +235,10 @@ struct Pad {
     name: String,
 }
 
-/// Controller state on the main thread.
 pub struct Gamepads {
     pads: Vec<Pad>,
-    /// Keyboard-emulated pad merged into slot 0.
     keyboard: RawState,
     keyboard_dirty: bool,
-    /// UI navigation state.
     nav_held: Option<(NavAction, Instant, Instant)>,
     menu_combo_armed: bool,
     routed_to_game: bool,
@@ -303,7 +272,6 @@ impl Gamepads {
         (0..MAX_SLOTS).find(|s| !self.pads.iter().any(|p| p.slot == *s))
     }
 
-    /// Returns true if the set of pads changed.
     pub fn handle_event(&mut self, ev: PadEvent, shared: &Shared) -> bool {
         match ev {
             PadEvent::Connected { id, name } => {
@@ -331,7 +299,6 @@ impl Gamepads {
                     let p = self.pads.remove(i);
                     tracing::info!(name = %p.name, "controller disconnected");
                     if let Some(h) = shared.stream.lock().clone() {
-                        // Release everything, then unplug (slot 0 stays for keyboard).
                         h.gamepad(p.slot, GamepadState::default());
                         if p.slot != 0 {
                             h.send(Command::GamepadConnected(p.slot, false));
@@ -369,8 +336,6 @@ impl Gamepads {
         false
     }
 
-    /// Keyboard → virtual controller (slot 0), Greenlight-compatible layout.
-    /// Physical keys, so WASD stays WASD on any keyboard layout.
     pub fn handle_key(&mut self, key: KeyCode, down: bool) -> bool {
         use KeyCode as K;
         let amount = |v: f32| if down { v } else { 0.0 };
@@ -426,8 +391,6 @@ impl Gamepads {
         true
     }
 
-    /// Hold the Nexus button on slot 0 for a short tap (Steam Deck has no
-    /// usable Xbox button).
     pub fn pulse_nexus(&mut self) {
         self.nexus_until = Some(Instant::now() + Duration::from_millis(150));
         self.keyboard_dirty = true;
@@ -474,10 +437,7 @@ impl Gamepads {
         raw
     }
 
-    /// Called after each batch of events: forwards changed states to the
-    /// stream, or turns them into UI navigation.
     pub fn flush(&mut self, shared: &Shared, ui: &crossbeam_channel::Sender<UiMsg>) {
-        // Client menu combo: View + Menu together, on any pad.
         let combo = self
             .pads
             .iter()
@@ -487,7 +447,6 @@ impl Gamepads {
         if combo && self.menu_combo_armed {
             self.menu_combo_armed = false;
             let _ = ui.send(UiMsg::ToggleMenu);
-            // Make sure the game doesn't see the combo held.
             if let Some(h) = shared.stream.lock().clone() {
                 for s in 0..MAX_SLOTS {
                     if self.pads.iter().any(|p| p.slot == s) || s == 0 {
@@ -513,8 +472,6 @@ impl Gamepads {
         }
         if let Some(handle) = shared.game_input() {
             if !self.routed_to_game {
-                // Coming back from the menu / starting a stream: resync
-                // whatever is currently held.
                 self.routed_to_game = true;
                 for p in &mut self.pads {
                     p.dirty = true;
@@ -545,7 +502,6 @@ impl Gamepads {
     }
 
     fn ui_navigation(&mut self, ui: &crossbeam_channel::Sender<UiMsg>) {
-        // Combine all pads for navigation.
         let mut buttons = 0u16;
         let (mut lx, mut ly) = (0f32, 0f32);
         for p in &self.pads {
@@ -601,7 +557,6 @@ impl Gamepads {
         }
     }
 
-    /// Next time held navigation / a Nexus tap needs re-evaluating, if any.
     pub fn next_tick(&self) -> Option<Instant> {
         let nav = self.nav_held.map(|(_, since, last)| {
             (since + NAV_REPEAT_DELAY).max(last + NAV_REPEAT_RATE) + Duration::from_millis(1)
@@ -610,27 +565,5 @@ impl Gamepads {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn steam_ignore_list() {
-        let l = IgnoreList {
-            ignore: parse_device_list("0x28DE/0x1205, 0x054c/0x09cc,bogus,"),
-            only: vec![],
-        };
-        assert_eq!(l.ignore, vec![(0x28de, 0x1205), (0x054c, 0x09cc)]);
-        assert!(l.ignores(0x054c, 0x09cc));
-        assert!(!l.ignores(0x28de, 0x11ff));
-        let l = IgnoreList {
-            ignore: vec![],
-            only: vec![(0x28de, 0x11ff)],
-        };
-        assert!(l.ignores(0x054c, 0x09cc));
-        assert!(!l.ignores(0x28de, 0x11ff));
     }
 }

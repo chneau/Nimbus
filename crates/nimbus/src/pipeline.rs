@@ -1,6 +1,3 @@
-//! Media pipeline threads: video decode → render mailbox, audio decode →
-//! audio output.
-
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,8 +11,6 @@ use xcloud::stream::{Command, EncodedAudioPacket, EncodedVideoFrame};
 use crate::audio_out::{self, AudioOut};
 use crate::shared::Shared;
 
-/// How long we hide corrupted video waiting for a keyframe after loss before
-/// giving up and decoding anyway (the server may be using intra refresh).
 const KEYFRAME_WAIT: Duration = Duration::from_millis(700);
 
 pub struct DecodedPicture {
@@ -38,7 +33,6 @@ pub struct DecodeStats {
     pub height: u32,
 }
 
-/// Single-slot "latest frame wins" handoff to the renderer.
 #[derive(Default)]
 pub struct Mailbox {
     slot: Mutex<Option<DecodedPicture>>,
@@ -79,8 +73,6 @@ impl VideoPipeline {
         }
     }
 
-    /// Wait for the decode thread to finish (its input channel must be
-    /// closed, which happens when the network thread exits).
     pub fn join(mut self) {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -126,7 +118,6 @@ fn video_thread(
         if f.keyframe {
             waiting_for_keyframe = None;
         } else if !f.contiguous && have_decoded {
-            // Unrecoverable loss: hide the corruption until a keyframe.
             if waiting_for_keyframe.is_none() {
                 tracing::debug!("frame loss, waiting for keyframe");
                 waiting_for_keyframe = Some(now);
@@ -161,7 +152,6 @@ fn video_thread(
                     s.width = frame.width;
                     s.height = frame.height;
                 }
-                // Behind? Keep decoding for references, but only show the newest.
                 if !rx.is_empty() {
                     stats.lock().skipped_frames += 1;
                     continue;
@@ -184,13 +174,11 @@ fn video_thread(
             Ok(None) => {}
             Err(e) => {
                 if !have_decoded {
-                    // Expected until the first keyframe with SPS/PPS shows up.
                     continue;
                 }
                 tracing::warn!("decode error: {e}");
                 request_keyframe(&shared);
                 waiting_for_keyframe = Some(Instant::now());
-                // The Linux decoder may have fallen back to software.
                 stats.lock().backend = dec.backend();
             }
         }
@@ -198,7 +186,6 @@ fn video_thread(
     tracing::debug!("video decode thread exiting");
 }
 
-/// Audio: Opus → output device, with a bounded buffer to keep latency low.
 pub struct AudioPipeline {
     thread: Option<JoinHandle<()>>,
 }
@@ -227,7 +214,6 @@ fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32) {
         Ok(d) => d,
         Err(e) => {
             tracing::error!("opus decoder: {e}");
-            // Drain so the network thread never blocks on us.
             while rx.recv().is_ok() {}
             return;
         }

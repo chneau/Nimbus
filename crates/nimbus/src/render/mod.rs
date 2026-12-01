@@ -1,5 +1,3 @@
-//! wgpu renderer: video plane (YUV → RGB + sharpening) and egui on top.
-
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -8,7 +6,6 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, RawDisplay
 
 use crate::settings::PresentPref;
 
-/// A display handle that can be moved to the render thread.
 #[derive(Debug, Clone, Copy)]
 pub struct SendDisplayHandle(pub RawDisplayHandle);
 unsafe impl Send for SendDisplayHandle {}
@@ -35,7 +32,6 @@ struct VideoTextures {
     width: u32,
     height: u32,
     layout: PixelLayout,
-    /// Planes alias VideoToolbox's IOSurfaces (recreated every frame).
     zero_copy: bool,
     planes: Vec<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
@@ -69,9 +65,6 @@ pub struct FrameInfo {
     pub presented_at: Instant,
 }
 
-/// Frames allowed in flight. One keeps latency minimal; "V-Sync" allows a
-/// second so a frame arriving just before vblank never waits behind the one
-/// on screen (smoother, at most one refresh more latency).
 fn frame_latency(pref: PresentPref) -> u32 {
     match pref {
         PresentPref::VSync => 2,
@@ -120,7 +113,6 @@ impl Renderer {
         .context("request_device")?;
 
         let caps = surface.get_capabilities(&adapter);
-        // Non-sRGB target: our shader outputs gamma-encoded (video) values.
         let format = caps
             .formats
             .iter()
@@ -287,7 +279,6 @@ impl Renderer {
         })
     }
 
-    /// Save the next rendered frame as a PNG (debugging / bug reports).
     pub fn request_screenshot(&mut self, path: std::path::PathBuf) {
         self.screenshot = Some(path);
     }
@@ -435,7 +426,6 @@ impl Renderer {
         })
     }
 
-    /// (Re)create upload targets for CPU-side pictures.
     fn ensure_cpu_textures(&mut self, img: &CpuImage, width: u32, height: u32) {
         if let Some(v) = &self.video
             && !v.zero_copy
@@ -512,9 +502,6 @@ impl Renderer {
         }
     }
 
-    /// Sample VideoToolbox's output directly: wrap the decoded IOSurface
-    /// planes as Metal textures, no pixel copies at all. The CoreVideo
-    /// objects are released by wgpu once the GPU is done with them.
     #[cfg(target_os = "macos")]
     fn upload_zero_copy(&mut self, pb: &nimbus_media::video::PixelBuffer) -> bool {
         use wgpu::hal;
@@ -586,7 +573,6 @@ impl Renderer {
         true
     }
 
-    /// Hand a decoded picture to the GPU.
     pub fn upload(&mut self, frame: &VideoFrame, sharpness: f32) {
         match &frame.image {
             FrameImage::Cpu(img) => self.upload_cpu(img, frame.width, frame.height),
@@ -627,7 +613,6 @@ impl Renderer {
         }
     }
 
-    /// Render one frame. Returns `None` when the surface wasn't available.
     pub fn render(
         &mut self,
         draw_video: bool,
@@ -656,8 +641,6 @@ impl Renderer {
         output: egui::FullOutput,
         pixels_per_point: f32,
     ) -> Option<FrameInfo> {
-        // When the window is hidden we normally skip rendering entirely; a
-        // pending screenshot is rendered offscreen instead.
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {

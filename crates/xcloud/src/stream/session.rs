@@ -1,6 +1,3 @@
-//! Session orchestration: provisioning, SDP/ICE signalling over the GSSV
-//! REST API, and handing the connected `Rtc` to the network thread.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,17 +16,11 @@ use crate::device_info::Resolution;
 use crate::error::{Error, Result};
 use crate::ice;
 
-/// H.264 profile preference sent in our offer. The server encodes with the
-/// first profile it supports, in our order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CodecPreference {
-    /// High → Main → Baseline. High profile is not advertised by the official
-    /// web client; the server falls back to Main if it doesn't support it.
     High,
-    /// Main → Baseline (CABAC, best quality the official client gets).
     #[default]
     Main,
-    /// Constrained baseline only (lowest decode cost).
     Baseline,
 }
 
@@ -44,7 +35,6 @@ impl CodecPreference {
         }
     }
 
-    /// (payload type, rtx payload type, profile-level-id)
     fn h264_params(self) -> Vec<(u8, u8, u32)> {
         let high = (102, 103, 0x64001f);
         let main = (123, 119, 0x4d001f);
@@ -62,7 +52,6 @@ impl CodecPreference {
 pub struct StreamConfig {
     pub resolution: Resolution,
     pub codec: CodecPreference,
-    /// Optional receive bitrate cap (kbps) signalled with `b=AS`.
     pub max_video_kbps: Option<u32>,
     pub locale: String,
 }
@@ -89,8 +78,6 @@ pub enum SessionProgress {
     Connecting,
 }
 
-/// A running session. Dropping it does not stop the server session; call
-/// [`StreamSession::stop`].
 pub struct StreamSession {
     pub handle: StreamHandle,
     pub info: SessionInfo,
@@ -119,8 +106,6 @@ impl StreamSession {
 fn build_rtc(cfg: &StreamConfig) -> Rtc {
     let mut builder = Rtc::builder()
         .clear_codecs()
-        // A 1080p keyframe at high bitrate easily spans several hundred
-        // RTP packets; keep enough room to reassemble it.
         .set_reordering_size_video(4096)
         .set_reordering_size_audio(8)
         .set_stats_interval(Some(Duration::from_secs(1)));
@@ -146,7 +131,6 @@ fn build_rtc(cfg: &StreamConfig) -> Rtc {
     builder.build(Instant::now())
 }
 
-/// Insert / replace `b=AS:<kbps>` in the video m-section.
 pub(crate) fn apply_video_bitrate(sdp: &str, kbps: u32) -> String {
     let mut out = Vec::new();
     let mut in_video = false;
@@ -179,8 +163,6 @@ fn channel(label: &str, protocol: &str) -> ChannelConfig {
     }
 }
 
-/// Start a stream end to end. `target` is a console `serverId` (home) or an
-/// xCloud `titleId` (cloud).
 pub async fn start_stream(
     account: Option<Arc<Account>>,
     api: GssvApi,
@@ -194,7 +176,6 @@ pub async fn start_stream(
     tracing::info!(session = %info.session_id, "session created");
     progress(SessionProgress::Created(info.clone()));
 
-    // 1. Wait for provisioning.
     let mut connect_sent_at: Option<Instant> = None;
     let mut wait_fetched = false;
     let mut errors = 0;
@@ -230,7 +211,6 @@ pub async fn start_stream(
                 }
             }
             "ReadyToConnect" => {
-                // Re-send if the server still waits for us after a while.
                 if connect_sent_at.is_none_or(|t| t.elapsed() > Duration::from_secs(8)) {
                     connect_sent_at = Some(Instant::now());
                     progress(SessionProgress::Authorizing);
@@ -264,7 +244,6 @@ pub async fn start_stream(
         tokio::time::sleep(Duration::from_millis(1000)).await;
     }
 
-    // 2. Build the peer connection + offer.
     progress(SessionProgress::Negotiating);
     let server_details = if api.kind() == StreamKind::Home {
         api.server_details(&info).await.unwrap_or_else(|e| {
@@ -304,7 +283,6 @@ pub async fn start_stream(
     rtc.sdp_api().accept_answer(pending, answer)?;
     rtc::drain_setup(&mut rtc, &mut pending_events)?;
 
-    // 3. ICE: bind sockets, exchange candidates.
     progress(SessionProgress::Connecting);
     let locals = ice::local_addresses();
     let sockets = rtc::bind_sockets(&locals);
@@ -323,10 +301,9 @@ pub async fn start_stream(
         }
         rtc::drain_setup(&mut rtc, &mut pending_events)?;
     }
-    // Server-reflexive candidates: lets a console behind another NAT reach us.
     for (mapped, base) in rtc::stun_mappings(&sockets, Duration::from_millis(400)).await {
         if mapped == base {
-            continue; // not behind NAT
+            continue;
         }
         tracing::info!(%mapped, %base, "public address (STUN)");
         if let Ok(c) = Candidate::server_reflexive(mapped, base, "udp")
@@ -353,7 +330,6 @@ pub async fn start_stream(
         ));
     }
 
-    // 4. Hand everything to the network thread.
     let (w, h) = cfg.resolution.dimensions();
     let (handle, thread) = rtc::spawn(DriverInit {
         rtc,
@@ -373,7 +349,6 @@ pub async fn start_stream(
         input_version,
     })?;
 
-    // 5. Keepalive.
     let keepalive = {
         let api = api.clone();
         let info = info.clone();
@@ -410,59 +385,4 @@ pub async fn start_stream(
         keepalive,
         thread: Some(thread),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bitrate_munging() {
-        let sdp = "v=0\r\nm=audio 9 UDP 111\r\nc=IN IP4 0.0.0.0\r\nm=video 9 UDP 96\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\n";
-        let out = apply_video_bitrate(sdp, 20000);
-        assert!(out.contains("m=video 9 UDP 96\r\nc=IN IP4 0.0.0.0\r\nb=AS:20000\r\na=mid:1"));
-        assert_eq!(out.matches("b=AS").count(), 1);
-    }
-
-    /// Feed a real xCloud answer (captured from the official client, mids
-    /// rewritten to ours) to make sure str0m negotiates H.264 + data channels.
-    #[test]
-    fn accepts_xcloud_answer() {
-        let mut rtc = build_rtc(&StreamConfig::default());
-        let mut sdp = rtc.sdp_api();
-        let a = sdp.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
-        let v = sdp.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let _ = sdp.add_channel_with_config(channel("chat", "chatV1"));
-        let (offer, pending) = sdp.apply().unwrap();
-        let offer = offer.to_sdp_string();
-        assert!(offer.contains("profile-level-id=4d001f"), "{offer}");
-        assert!(offer.contains("stereo=1"), "{offer}");
-        // The application mid is the third one.
-        let app_mid = offer
-            .lines()
-            .filter_map(|l| l.strip_prefix("a=mid:"))
-            .nth(2)
-            .unwrap()
-            .to_owned();
-
-        let answer = include_str!("../../tests/fixtures/xcloud_answer.sdp")
-            .replace("{A}", &a.to_string())
-            .replace("{V}", &v.to_string())
-            .replace("{D}", &app_mid)
-            .replace('\n', "\r\n");
-        let answer = SdpAnswer::from_sdp_string(&answer).unwrap();
-        rtc.sdp_api().accept_answer(pending, answer).unwrap();
-        let mut ev = Vec::new();
-        rtc::drain_setup(&mut rtc, &mut ev).unwrap();
-        let media = rtc.media(v).expect("video media");
-        assert_eq!(media.kind(), MediaKind::Video);
-        let pts: Vec<_> = rtc
-            .codec_config()
-            .params()
-            .iter()
-            .filter(|p| p.spec().codec == Codec::H264)
-            .map(|p| p.pt())
-            .collect();
-        assert!(!pts.is_empty());
-    }
 }

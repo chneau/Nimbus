@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Build a self-contained target/Nimbus.app (pure Rust + system frameworks; video via VideoToolbox).
-# Usage: mise run bundle:macos
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -10,7 +8,6 @@ APP=target/Nimbus.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/nimbus "$APP/Contents/MacOS/nimbus"
-# sips can't write a 1024px icns, so go through iconutil (macOS scales the smaller sizes itself).
 ICONSET=$(mktemp -d)/nimbus.iconset
 mkdir "$ICONSET" && cp packaging/icons/nimbus-1024.png "$ICONSET/icon_512x512@2x.png"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/nimbus.icns"
@@ -36,7 +33,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# Ad-hoc sign so Gatekeeper lets it run locally.
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 echo "Built $APP"
 otool -L "$APP/Contents/MacOS/nimbus" | sed 's/^/  /'

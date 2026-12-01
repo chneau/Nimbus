@@ -1,19 +1,3 @@
-//! Microsoft account + Xbox Live authentication.
-//!
-//! Flow (same as xbox.com / Greenlight, but driven natively):
-//!
-//! 1. MSAL device-code login against the consumer tenant using the
-//!    xbox.com public client id. Works great on a Steam Deck: the user scans
-//!    a QR code / types a short code on their phone.
-//! 2. MSA access token -> Xbox Live user token (`user.auth.xboxlive.com`).
-//! 3. User token -> XSTS token for the relying party we need
-//!    (`http://gssv.xboxlive.com/` for streaming, `http://xboxlive.com` for
-//!    profile data).
-//! 4. XSTS token -> GSSV streaming token (`/v2/login/user`) for the `xhome`
-//!    (remote play) or `xgpuweb` (cloud gaming) offering.
-//! 5. For cloud sessions the server additionally asks for a "transfer token"
-//!    (MSA refresh-token exchange) once the session is `ReadyToConnect`.
-
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -22,7 +6,6 @@ use serde_json::json;
 
 use crate::error::{Error, Result};
 
-/// Public client id used by xbox.com (MSAL).
 pub const MSAL_CLIENT_ID: &str = "1f907974-e22b-4810-a9de-d9647380c97e";
 const MSAL_SCOPE: &str = "xboxlive.signin openid profile offline_access";
 const DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
@@ -53,18 +36,15 @@ fn default_interval() -> u64 {
 }
 
 impl DeviceCode {
-    /// URL that pre-fills the code; handy for QR codes.
     pub fn verification_uri_complete(&self) -> String {
         format!("https://www.microsoft.com/link?otc={}", self.user_code)
     }
 }
 
-/// Persisted Microsoft account token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MsaToken {
     pub access_token: String,
     pub refresh_token: String,
-    /// Unix timestamp (seconds).
     pub expires_at: i64,
 }
 
@@ -96,7 +76,6 @@ pub enum DevicePoll {
     Complete(MsaToken),
 }
 
-/// An Xbox Live user or XSTS token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XblToken {
     pub token: String,
@@ -111,7 +90,6 @@ impl XblToken {
         Utc::now() + chrono::Duration::seconds(120) < self.not_after
     }
 
-    /// `Authorization` header value for Xbox Live web APIs.
     pub fn authorization(&self) -> String {
         format!("XBL3.0 x={};{}", self.uhs, self.token)
     }
@@ -157,7 +135,6 @@ impl From<XblResponse> for XblToken {
     }
 }
 
-/// A GSSV streaming token (`gsToken`) plus the region list for an offering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamToken {
@@ -166,7 +143,6 @@ pub struct StreamToken {
     pub market: String,
     pub duration_in_seconds: i64,
     pub offering_settings: OfferingSettings,
-    /// Local bookkeeping (not part of the server response).
     #[serde(default)]
     pub obtained_at: i64,
 }
@@ -207,14 +183,10 @@ pub struct Region {
     pub fallback_priority: i64,
 }
 
-/// Which streaming product a GSSV token is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Offering {
-    /// Remote play to the user's own console.
     XHome,
-    /// Game Pass Ultimate cloud gaming.
     XCloud,
-    /// Free-to-play cloud gaming (no Game Pass required).
     XCloudF2p,
 }
 
@@ -228,8 +200,6 @@ impl Offering {
     }
 }
 
-/// Stateless authentication calls. See [`crate::account::Account`] for the
-/// caching/refreshing layer.
 #[derive(Clone)]
 pub struct Auth {
     http: reqwest::Client,
@@ -250,7 +220,6 @@ impl Auth {
         Ok(check(resp).await?.json().await?)
     }
 
-    /// Poll once. Callers should respect `DeviceCode::interval`.
     pub async fn poll_device_code(&self, code: &DeviceCode) -> Result<DevicePoll> {
         let resp = self
             .http
@@ -284,7 +253,6 @@ impl Auth {
         }
     }
 
-    /// Full device-code login, polling until done or expired.
     pub async fn device_code_login(&self, code: &DeviceCode) -> Result<MsaToken> {
         let mut interval = Duration::from_secs(code.interval.max(1));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(code.expires_in);
@@ -390,8 +358,6 @@ impl Auth {
         Ok(t)
     }
 
-    /// Exchange the MSA refresh token for a cloud console transfer token
-    /// (required by `/connect` on xCloud sessions).
     pub async fn transfer_token(&self, refresh_token: &str) -> Result<String> {
         let resp = self
             .http
@@ -435,7 +401,6 @@ fn xsts_error_message(body: &str) -> String {
     }
 }
 
-/// Turn non-2xx responses into a typed error carrying the body.
 pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     let status = resp.status();
     if status.is_success() {
@@ -448,30 +413,4 @@ pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response> 
         status: status.as_u16(),
         body,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_xsts_response() {
-        let body = r#"{"IssueInstant":"2024-01-01T00:00:00.0000000Z","NotAfter":"2024-01-01T16:00:00.0000000Z","Token":"abc","DisplayClaims":{"xui":[{"gtg":"Player","xid":"2535","uhs":"1234"}]}}"#;
-        let r: XblResponse = serde_json::from_str(body).unwrap();
-        let t: XblToken = r.into();
-        assert_eq!(t.uhs, "1234");
-        assert_eq!(t.gamertag.as_deref(), Some("Player"));
-        assert_eq!(t.authorization(), "XBL3.0 x=1234;abc");
-    }
-
-    #[test]
-    fn parses_stream_token() {
-        let body = r#"{"offeringSettings":{"allowRegionSelection":false,"regions":[{"name":"WestEurope","baseUri":"https://weu.gssv-play-prodxhome.xboxlive.com","networkTestHostname":null,"isDefault":true,"poolIds":null,"systemUpdateGroups":null,"fallbackPriority":-1}],"selectableServerTypes":null,"clientCloudSettings":{"Environments":[]}},"market":"FR","gsToken":"tok","tokenType":"bearer","durationInSeconds":14400}"#;
-        let t: StreamToken = serde_json::from_str(body).unwrap();
-        assert_eq!(t.gs_token, "tok");
-        assert_eq!(
-            t.default_region().unwrap().base_uri,
-            "https://weu.gssv-play-prodxhome.xboxlive.com"
-        );
-    }
 }

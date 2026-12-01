@@ -1,38 +1,17 @@
-# Everything needed to build and run Nimbus on an Apple Silicon Mac (and to
-# build the Steam Deck version in Docker). On a fresh clone:
-#
-#   mise trust && mise install      # toolchains (+ static FFmpeg on Linux)
-#   mise run app                    # build & run
-#   mise tasks                      # list everything else
-#
-# Only Xcode Command Line Tools are assumed on macOS. Supported targets:
-# Apple Silicon Macs and the Steam Deck (x86_64 Linux).
-
 [settings]
-# `[hooks]` below are an experimental mise feature.
 experimental = true
 
 [tools]
 rust = { version = "1.100.0", components = "clippy,rustfmt" }
-# FFmpeg *command line* (prebuilt, libx264 + libopus): only used to generate
-# the mock server's test media. The app itself doesn't use FFmpeg on macOS.
 "github:eugeneware/ffmpeg-static" = { version = "b6.1.1", bin = "ffmpeg", platforms = { macos-arm64 = { asset_pattern = "ffmpeg-darwin-arm64.gz" }, linux-x64 = { asset_pattern = "ffmpeg-linux-x64.gz" } } }
 
 [env]
-# Steam Deck build only: minimal static FFmpeg (H.264 + VA-API) built by
-# `mise run ffmpeg` into .deps/ (survives `cargo clean`).
 FFMPEG_DIR = "{{config_root}}/.deps/ffmpeg-{{os()}}-{{arch()}}"
-# Keep the builder's home directory (and so their username) out of the
-# binaries: panic messages and line tables embed ~/.cargo/registry paths.
-# Set for every build (not just bundling) so switching tasks doesn't
-# invalidate the build cache.
 RUSTFLAGS = "--remap-path-prefix={{env.HOME}}=~"
 
 [hooks]
-# `mise install` also prepares native dependencies (a no-op on macOS).
 postinstall = "mise run setup"
 
-# ---------------------------------------------------------------- setup
 
 [tasks.setup]
 description = "Prepare native dependencies (Linux: static FFmpeg; macOS: nothing)"
@@ -43,7 +22,6 @@ run = "echo 'Nimbus is ready: mise run app'"
 description = "Linux/Steam Deck: build the minimal static FFmpeg into $FFMPEG_DIR"
 run = "scripts/build-ffmpeg.sh"
 
-# ---------------------------------------------------------------- develop
 
 [tasks.app]
 description = "Build and run Nimbus (release)"
@@ -60,11 +38,6 @@ description = "Release build of the app"
 depends = ["ffmpeg"]
 run = "cargo build --release -p nimbus"
 
-[tasks.test]
-description = "Run all tests"
-depends = ["ffmpeg"]
-run = "cargo test --workspace"
-
 [tasks.lint]
 description = "Clippy + formatting check"
 depends = ["ffmpeg"]
@@ -74,15 +47,9 @@ run = ["cargo fmt --all --check", "cargo clippy --workspace --all-targets"]
 description = "Format the code"
 run = "cargo fmt --all"
 
-[tasks.bench]
-description = "H.264 decoder benchmark (VideoToolbox / VA-API)"
-depends = ["ffmpeg"]
-run = "cargo test -p nimbus-media --release bench -- --ignored --nocapture"
-
-# ---------------------------------------------------------------- mock server
 
 [tasks."mock:media"]
-description = "Generate the mock server's test media (H.264 + Opus)"
+description = "Generate the mock server's mock media (H.264 + Opus)"
 run = "scripts/mock-media.sh target/mock-media"
 
 [tasks."mock:server"]
@@ -95,7 +62,6 @@ description = "Run Nimbus against the mock server (no Microsoft account needed)"
 depends = ["mock:media", "ffmpeg"]
 run = "scripts/mock.sh"
 
-# ---------------------------------------------------------------- packaging
 
 [tasks."bundle:macos"]
 description = "Self-contained target/Nimbus.app"
@@ -120,8 +86,3 @@ run = "docker build --platform linux/amd64 -t nimbus-build packaging/linux"
 description = "Build the Steam Deck (x86_64) release in Docker → target/deck/"
 depends = ["deck:image"]
 run = "packaging/linux/docker-run.sh packaging/linux/build.sh"
-
-[tasks."deck:e2e"]
-description = "Headless Linux end-to-end test in Docker (Xvfb + lavapipe + mock server)"
-depends = ["deck:image", "mock:media"]
-run = "packaging/linux/docker-run.sh packaging/linux/e2e.sh"

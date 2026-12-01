@@ -1,5 +1,3 @@
-//! Persisted user settings.
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -8,13 +6,9 @@ use xcloud::stream::CodecPreference;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PresentPref {
-    /// Mailbox when available (no tearing, newest frame wins), else V-Sync
-    /// with a single frame in flight.
     #[default]
     LowLatency,
-    /// Classic V-Sync (FIFO). Smoothest, ~1 frame more latency.
     VSync,
-    /// No sync at all. Lowest latency, may tear.
     Immediate,
 }
 
@@ -34,20 +28,15 @@ impl PresentPref {
 pub struct Settings {
     pub resolution: Resolution,
     pub codec: CodecPreference,
-    /// 0 = unlimited.
     pub max_bitrate_mbps: u32,
     pub present: PresentPref,
-    /// 0.0 ..= 1.0 contrast-adaptive sharpening strength.
     pub sharpness: f32,
     pub show_stats: bool,
     pub fullscreen_on_stream: bool,
     pub start_fullscreen: bool,
-    /// Radial stick deadzone, 0.0 ..= 0.3.
     pub deadzone: f32,
-    /// Target audio buffer in milliseconds.
     pub audio_buffer_ms: u32,
     pub locale: String,
-    /// Preferred xCloud region name (None = server default).
     pub xcloud_region: Option<String>,
 }
 

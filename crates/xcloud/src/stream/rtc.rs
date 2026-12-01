@@ -1,6 +1,3 @@
-//! The network thread: drives `str0m` (sans-IO WebRTC) over mio UDP sockets
-//! and implements the xCloud data channel protocols.
-
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
@@ -26,8 +23,6 @@ use crate::protocol::input::{
 use crate::protocol::messages::{self, MessageEvent};
 
 const WAKER_TOKEN: Token = Token(usize::MAX);
-/// Resend the gamepad state at least this often (keeps the server in sync
-/// even if it drops a report and matches the official client's cadence).
 const GAMEPAD_HEARTBEAT: Duration = Duration::from_millis(16);
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
@@ -79,8 +74,6 @@ pub(crate) struct BoundSocket {
     pub local: SocketAddr,
 }
 
-/// Bind one UDP socket per local address with large kernel buffers
-/// (keyframes at 1080p high bitrate arrive as bursts of hundreds of packets).
 pub(crate) fn bind_sockets(addrs: &[IpAddr]) -> Vec<BoundSocket> {
     use socket2::{Domain, Socket, Type};
     let mut out = Vec::new();
@@ -117,8 +110,6 @@ pub(crate) fn bind_sockets(addrs: &[IpAddr]) -> Vec<BoundSocket> {
     out
 }
 
-/// Learn the public (server-reflexive) address of each IPv4 socket via STUN.
-/// Best effort: returns whatever answered within `timeout`.
 pub(crate) async fn stun_mappings(
     sockets: &[BoundSocket],
     timeout: Duration,
@@ -168,13 +159,11 @@ pub(crate) async fn stun_mappings(
     found
 }
 
-/// Drain `poll_output` until a timeout, transmitting packets and
-/// collecting events (used during setup, before the thread runs).
 pub(crate) fn drain_setup(rtc: &mut Rtc, events: &mut Vec<Event>) -> Result<()> {
     loop {
         match rtc.poll_output()? {
             Output::Timeout(_) => return Ok(()),
-            Output::Transmit(_) => {} // nothing to transmit before candidates exist
+            Output::Transmit(_) => {}
             Output::Event(e) => events.push(e),
         }
     }
@@ -190,7 +179,6 @@ pub(crate) struct DriverInit {
     pub pending_events: Vec<Event>,
     pub sinks: StreamSinks,
     pub video_size: (u32, u32),
-    /// Negotiated input protocol version.
     pub input_version: u8,
 }
 
@@ -228,7 +216,6 @@ struct Driver {
     buf: Vec<u8>,
 }
 
-/// Spawn the network thread. Returns a handle for sending commands.
 pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::JoinHandle<()>)> {
     let poll = Poll::new()?;
     let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
@@ -270,7 +257,6 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         last_stats_emit: epoch,
         buf: vec![0u8; 2048],
     };
-    // Gamepad 0 always exists (keyboard / first controller).
     driver.pads[0] = Some(GamepadState::default());
 
     let handle = StreamHandle {
@@ -299,7 +285,6 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
 fn raise_thread_priority() {
     #[cfg(target_os = "macos")]
     unsafe {
-        // QOS_CLASS_USER_INTERACTIVE
         unsafe extern "C" {
             fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
         }
@@ -406,7 +391,6 @@ impl Driver {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(timeout),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    // ICMP port unreachable etc. on some platforms; not fatal.
                     tracing::debug!(%local, "recv error: {e}");
                     return Ok(timeout);
                 }
@@ -419,8 +403,6 @@ impl Driver {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 Command::Gamepad(i, state) => {
-                    // States for unannounced slots are ignored (the slot must
-                    // be added with GamepadConnected first).
                     if let Some(slot) = self.pads.get_mut(i as usize)
                         && slot.is_some()
                         && *slot != Some(state)
@@ -433,7 +415,6 @@ impl Driver {
                 Command::GamepadConnected(i, added) => {
                     if let Some(slot) = self.pads.get_mut(i as usize) {
                         let was = slot.is_some();
-                        // Slot 0 always stays registered (keyboard / first pad).
                         let now_present = added || i == 0;
                         if now_present && !was {
                             *slot = Some(GamepadState::default());
@@ -483,8 +464,6 @@ impl Driver {
         Ok(Some(self.drain()?))
     }
 
-    /// Send pending input. Gamepad states are always included when dirty or
-    /// when `heartbeat` is set.
     fn flush_input(&mut self, heartbeat: bool) {
         let include_pads = self.pads_dirty || heartbeat;
         let pads: Vec<(u8, GamepadState)> = if include_pads {
@@ -510,8 +489,6 @@ impl Driver {
 
     fn send(&mut self, kind: ChannelKind, binary: bool, data: Vec<u8>) {
         if !self.open.contains(&kind) {
-            // Input is real-time: don't queue stale reports for a channel
-            // that isn't up (or went away).
             if (kind != ChannelKind::Input || !self.handshake_done) && self.outbox.len() < 256 {
                 self.outbox.push_back((kind, binary, data));
             }
@@ -522,8 +499,6 @@ impl Driver {
             Some(mut ch) => match ch.write(binary, &data) {
                 Ok(true) => {}
                 Ok(false) => {
-                    // SCTP send buffer full. Input reports are superseded by
-                    // the next one anyway; everything else is retried.
                     if kind != ChannelKind::Input && self.outbox.len() < 256 {
                         self.outbox.push_back((kind, binary, data));
                     }
@@ -573,7 +548,6 @@ impl Driver {
         }
     }
 
-    /// Drain `poll_output` until it yields a timeout.
     fn drain(&mut self) -> Result<Instant> {
         loop {
             match self.rtc.poll_output()? {
@@ -770,7 +744,6 @@ impl Driver {
                 ) {
                     self.send(ChannelKind::Message, false, m.into_bytes());
                 }
-                // Start from a clean picture.
                 self.request_keyframe(true);
                 let _ = self.sinks.events.send(StreamEvent::Ready);
             }

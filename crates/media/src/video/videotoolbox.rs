@@ -1,11 +1,3 @@
-//! H.264 decoding with VideoToolbox, called directly (no FFmpeg).
-//!
-//! * frames are decoded synchronously and without temporal processing, so
-//!   each access unit produces its picture before `decode` returns;
-//! * output buffers are IOSurface-backed and Metal compatible: the renderer
-//!   wraps them as Metal textures (see [`MetalTextureCache`]) instead of
-//!   copying pixels around.
-
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
@@ -42,15 +34,11 @@ const NAL_SPS: u8 = 7;
 const NAL_PPS: u8 = 8;
 const NAL_AUD: u8 = 9;
 const NAL_FILLER: u8 = 12;
-/// kVTInvalidSessionErr: the session must be recreated (e.g. after sleep).
 const INVALID_SESSION: i32 = -12903;
 
-/// A decoded picture: an IOSurface-backed NV12 `CVPixelBuffer`.
 #[derive(Clone)]
 pub struct PixelBuffer(CFRetained<CVPixelBuffer>);
 
-// CoreVideo buffers are reference counted with atomic retain/release and
-// safe to hand between threads.
 unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 
@@ -67,8 +55,6 @@ impl PixelBuffer {
         CVPixelBufferGetHeight(&self.0) as u32
     }
 
-    /// Copy the planes to system memory (fallback when zero-copy rendering
-    /// is unavailable).
     pub fn copy_to_cpu(&self, pool: &super::BufferPool) -> super::CpuImage {
         let pb = &*self.0;
         unsafe {
@@ -106,8 +92,6 @@ impl PixelBuffer {
     }
 }
 
-/// Output of the decompression callback (stable heap location, passed as
-/// the callback's refcon).
 #[derive(Default)]
 struct Output {
     status: i32,
@@ -142,7 +126,6 @@ pub struct VideoDecoder {
     consecutive_errors: u32,
 }
 
-// The session is only used from the decode thread that owns the decoder.
 unsafe impl Send for VideoDecoder {}
 
 fn cf(t: &impl AsRef<CFType>) -> &CFType {
@@ -197,8 +180,6 @@ impl VideoDecoder {
             CFRetained::from_raw(NonNull::new(format as *mut CMFormatDescription).unwrap())
         };
 
-        // NV12, IOSurface backed, Metal compatible: lets the renderer sample
-        // the decoded picture directly.
         let pixel_formats = objc2_core_foundation::CFArray::from_retained_objects(&[
             CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32),
             CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32),
@@ -253,8 +234,6 @@ impl VideoDecoder {
         Ok(())
     }
 
-    /// Decode one Annex-B access unit. Returns the picture (always, for a
-    /// decodable frame) or `None` while waiting for SPS/PPS.
     pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {
         self.sample.clear();
         let mut new_sps = None;
@@ -265,7 +244,6 @@ impl VideoDecoder {
                 NAL_PPS => new_pps = Some(nal),
                 NAL_AUD | NAL_FILLER => {}
                 _ => {
-                    // AVCC: 4-byte big-endian length prefix.
                     self.sample
                         .extend_from_slice(&(nal.len() as u32).to_be_bytes());
                     self.sample.extend_from_slice(nal);
@@ -339,8 +317,6 @@ impl VideoDecoder {
         self.output.frame = None;
         self.output.status = 0;
         let mut info = VTDecodeInfoFlags(0);
-        // Synchronous decode, no temporal processing: the output callback
-        // runs before this returns.
         let status = unsafe {
             session.decode_frame(&sample, VTDecodeFrameFlags(0), ptr::null_mut(), &mut info)
         };
@@ -358,7 +334,6 @@ impl VideoDecoder {
             )));
         }
         let Some(frame) = self.output.frame.take() else {
-            // Dropped by the decoder (e.g. waiting for a keyframe).
             return Ok(None);
         };
         self.consecutive_errors = 0;
@@ -366,8 +341,6 @@ impl VideoDecoder {
         let pb = frame.raw();
         let format_type = CVPixelBufferGetPixelFormatType(pb);
         let full_range = format_type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-        // CVBufferGetAttachment (not the macOS 12+ Copy variant) so this links
-        // against older SDKs too.
         #[allow(deprecated)]
         let matrix = unsafe { pb.get_attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut()) }
             .and_then(|v| v.downcast::<CFString>().ok())
@@ -398,14 +371,11 @@ impl Drop for VideoDecoder {
     }
 }
 
-/// Wraps decoded `CVPixelBuffer` planes as Metal textures (zero copy).
 pub struct MetalTextureCache(CFRetained<CVMetalTextureCache>);
 
 unsafe impl Send for MetalTextureCache {}
 unsafe impl Sync for MetalTextureCache {}
 
-/// A plane of a decoded picture as a Metal texture. Keep this alive until
-/// the GPU is done sampling it.
 pub struct MetalPlane {
     pub texture: Retained<ProtocolObject<dyn MTLTexture>>,
     pub width: u32,
@@ -432,7 +402,6 @@ impl MetalTextureCache {
         }))
     }
 
-    /// Luma (R8) and chroma (RG8) planes of an NV12 picture.
     pub fn planes(&self, buffer: &PixelBuffer) -> Option<[MetalPlane; 2]> {
         let pb = buffer.raw();
         let make = |plane: usize, format: MTLPixelFormat| -> Option<MetalPlane> {

@@ -1,11 +1,5 @@
 name: Steam Deck build
 
-# Builds the x86_64 Linux / Steam Deck release in the same Ubuntu 22.04
-# container the project uses locally, so the binary stays compatible with
-# SteamOS 3.x (glibc 2.35).
-#
-# Run manually from the Actions tab, or push a tag (e.g. v0.1.0-deck) to
-# attach the tarball to a GitHub release.
 
 on:
   workflow_dispatch:

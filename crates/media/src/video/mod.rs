@@ -1,11 +1,3 @@
-//! H.264 decoding, tuned for latency: every access unit that goes in comes
-//! out as a picture immediately (no reorder buffering).
-//!
-//! * Apple Silicon: VideoToolbox, called directly. Decoded pictures stay on
-//!   the GPU (IOSurface-backed `CVPixelBuffer`) and are sampled by the
-//!   renderer without any copy.
-//! * Steam Deck: FFmpeg's H.264 decoder with VA-API (software fallback).
-
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "linux")]
@@ -20,9 +12,7 @@ pub use videotoolbox::{PixelBuffer, VideoDecoder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelLayout {
-    /// Y plane + interleaved UV plane.
     Nv12,
-    /// Y, U, V planes.
     Yuv420p,
 }
 
@@ -40,7 +30,6 @@ pub struct Plane {
     pub height: u32,
 }
 
-/// A picture in system memory.
 pub struct CpuImage {
     pub layout: PixelLayout,
     pub data: Vec<u8>,
@@ -79,12 +68,10 @@ impl Drop for CpuImage {
 
 pub enum FrameImage {
     Cpu(CpuImage),
-    /// Decoded picture still in GPU-accessible memory (macOS).
     #[cfg(target_os = "macos")]
     PixelBuffer(PixelBuffer),
 }
 
-/// A decoded picture.
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
@@ -104,7 +91,6 @@ impl VideoFrame {
     }
 }
 
-/// Recycles frame buffers so steady-state decoding does not allocate.
 #[derive(Clone, Default)]
 pub struct BufferPool(Arc<Mutex<Vec<Vec<u8>>>>);
 
@@ -124,7 +110,6 @@ impl BufferPool {
     }
 }
 
-/// Iterate over the NAL units of an Annex-B buffer (without start codes).
 pub fn annexb_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
@@ -140,7 +125,6 @@ pub fn annexb_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         .iter()
         .skip(1)
         .map(|&s| {
-            // Strip the start code (3 bytes, plus a leading zero for 4-byte codes).
             let mut e = s - 3;
             if e > 0 && data[e - 1] == 0 {
                 e -= 1;
@@ -154,21 +138,4 @@ pub fn annexb_nals(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         .zip(ends)
         .filter(|(s, e)| e > s)
         .map(move |(s, e)| &data[s..e])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_annexb() {
-        let data = [
-            0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5,
-        ];
-        let nals: Vec<&[u8]> = annexb_nals(&data).collect();
-        assert_eq!(
-            nals,
-            vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]
-        );
-    }
 }

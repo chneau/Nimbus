@@ -15,16 +15,6 @@ UDP ─► str0m (WebRTC, sans-IO) ─► H.264 frames ─► VideoToolbox (Mac)
 controller events (gilrs, own thread) ─► input packets (sent immediately, no polling loop)
 ```
 
-| Consoles | Cloud library | Settings |
-|---|---|---|
-| ![consoles](docs/screenshots/consoles.png) | ![cloud](docs/screenshots/cloud.png) | ![settings](docs/screenshots/settings.png) |
-
-| Streaming with stats (F1) | In-stream menu (View + Menu) | Sign-in |
-|---|---|---|
-| ![stats](docs/screenshots/stream-stats.png) | ![menu](docs/screenshots/menu.png) | ![login](docs/screenshots/login.png) |
-
-*(Screenshots taken against the bundled mock server, which streams a test pattern.)*
-
 ## Why it's better than a browser-based client
 
 | | Greenlight (Electron / Chromium WebRTC) | Nimbus |
@@ -67,14 +57,14 @@ overlay (F1) shows the live breakdown (network/queue + decode + render).
 ## Getting started
 
 Everything is managed by [mise](https://mise.jdx.dev): the Rust toolchain and
-the test-media tools. No Homebrew, and no C libraries to build on macOS: the
+the FFmpeg CLI used for mock media. No Homebrew, and no C libraries to build on macOS: the
 window (winit), controllers (gilrs), audio output (cpal) and Opus decoding are
 Rust, and video is decoded by VideoToolbox. On a fresh clone:
 
 ```sh
-mise trust          # allow this repo's mise.toml
-mise install        # Rust + test-media tools
-mise run app        # build & run Nimbus
+mise trust
+mise install
+mise run app
 ```
 
 The only prerequisite on the Mac is the Xcode Command Line Tools
@@ -87,15 +77,13 @@ self-contained.
 |---|---|
 | `mise run app` / `dev` | run Nimbus (release / debug) |
 | `mise run build` | release build (`target/release/nimbus`) |
-| `mise run test` / `lint` / `fmt` | tests, clippy + rustfmt check, format |
-| `mise run bench` | decoder benchmark |
+| `mise run lint` / `fmt` | clippy + rustfmt check, format |
 | `mise run mock` | run Nimbus against the local mock server (no account needed) |
-| `mise run mock:server` / `mock:media` | just the mock server / regenerate its test media |
+| `mise run mock:server` / `mock:media` | just the mock server / regenerate its mock media |
 | `mise run bundle:macos` | self-contained `target/Nimbus.app` |
 | `mise run dmg:macos` | `target/Nimbus-<version>-macos-arm64.dmg` (drag-to-Applications installer) |
 | `mise run release:macos` | build the DMG and publish GitHub release `v<version>` with generated notes (`--draft` / `--prerelease` pass through) |
 | `mise run deck:build` | Steam Deck (x86_64 Linux) release in Docker → `target/deck/` |
-| `mise run deck:e2e` | headless Linux end-to-end test in Docker (Xvfb + lavapipe + mock server) |
 | `mise run ffmpeg` / `setup` | Steam Deck build only: static FFmpeg (H.264 + VA-API); a no-op on macOS |
 
 Plain `cargo …` commands work too inside a mise-activated shell.
@@ -126,17 +114,17 @@ the X11 libraries are loaded at runtime. Then:
    fields open Steam's on-screen keyboard.
 4. Sign in by scanning the QR code with your phone.
 
-## Testing without a console: the mock server
+## Running without a console: the mock server
 
 `crates/xcloud/examples/mock_server.rs` is a local stand-in for the streaming
 backend. It serves the GSSV REST API, answers the WebRTC offer with str0m,
-streams a looping H.264 + Opus test file, acknowledges the data-channel
+streams a looping H.264 + Opus mock file, acknowledges the data-channel
 handshake, logs controller input and shows a console dialog when you press
 **Y**.
 
 ```sh
-mise run mock                                   # media + server + app, no sign-in
-NIMBUS_AUTOSTREAM=home mise run mock            # …and start streaming right away
+mise run mock
+NIMBUS_AUTOSTREAM=home mise run mock
 ```
 
 Debug environment variables:
@@ -146,10 +134,7 @@ Debug environment variables:
 | `NIMBUS_MOCK=<url>` | use a mock GSSV server, skip sign-in |
 | `NIMBUS_AUTOSTREAM=home` | start streaming the first console automatically |
 | `NIMBUS_SCREENSHOT=<png>[,<secs>]` | save a screenshot of the window after a delay |
-| `NIMBUS_EXIT_AFTER=<secs>` | quit after a delay |
-| `NIMBUS_TEST_NAV=rb,down,activate,wait,back` | replay controller navigation (one step every 400 ms) |
-| `NIMBUS_TEST_INPUT=1` | press (A) every second while streaming |
-| `NIMBUS_MUTE=1` | never open an audio device (implied by `NIMBUS_SCREENSHOT`, `NIMBUS_EXIT_AFTER` and `NIMBUS_TEST_*`, so automated runs are silent) |
+| `NIMBUS_MUTE=1` | never open an audio device (implied by `NIMBUS_SCREENSHOT`, so screenshots are silent) |
 | `NIMBUS_HOME=<dir>` | config/cache directory (default: platform config dir) |
 | `NIMBUS_TAB=cloud\|settings` | start on another tab |
 | `RUST_LOG=info,xcloud=debug` | verbose protocol logging (SDP, ICE, data channels) |
@@ -181,7 +166,7 @@ crates/media    H.264 decoding (VideoToolbox + zero-copy Metal on Mac, FFmpeg/VA
 crates/nimbus   the app: winit window, gilrs controllers, cpal audio, wgpu renderer,
                 egui UI
 packaging/      macOS .app / DMG / release scripts, Linux/Steam Deck Docker build (Dockerfile,
-                build.sh, e2e.sh, docker-run.sh)
+                build.sh, docker-run.sh)
 ```
 
 Threads: **main** (winit events; keyboard + controller state → network
@@ -211,7 +196,7 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
 * The Steam Deck still uses FFmpeg (H.264 + VA-API only). The pure-Rust
   VA-API option (`cros-codecs`) holds decoded frames until its reference
   buffer fills (up to ~4 frames, ~67 ms at 1080p60), so switching needs a
-  patched low-latency output path and testing on real Deck hardware.
+  patched low-latency output path and validation on real Deck hardware.
 * Possible next steps: zero-copy VA-API → Vulkan (DMA-BUF) on the Deck, HDR,
   Flatpak packaging.
 

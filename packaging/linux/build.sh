@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Linux / Steam Deck release build (runs inside the build container, or on a
-# Linux machine with the -dev packages listed in the Dockerfile).
-# Output: target/deck/nimbus and target/deck/nimbus-linux-<arch>.tar.gz
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mise install
@@ -20,7 +17,6 @@ cp "$BIN" "$OUT/nimbus"
 cp "$BIN" "$APPDIR/usr/bin/nimbus"
 cp packaging/linux/nimbus.desktop packaging/linux/nimbus.png "$APPDIR/"
 cat > "$APPDIR/AppRun" <<'RUN'
-#!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 exec "$HERE/usr/bin/nimbus" "$@"
 RUN

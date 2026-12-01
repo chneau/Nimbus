@@ -1,6 +1,3 @@
-//! Artwork loading: HTTP → disk cache → decode/resize off-thread → egui
-//! texture.
-
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -113,7 +110,6 @@ impl Images {
         });
     }
 
-    /// Texture for `url`, requesting it if needed.
     pub fn get(&mut self, url: &str) -> Option<egui::TextureId> {
         match self.slots.get(url) {
             Some(Slot::Ready(t)) => Some(t.id()),
@@ -136,7 +132,6 @@ impl Images {
     }
 }
 
-/// Render a QR code into a texture.
 pub fn qr_texture(ctx: &egui::Context, text: &str) -> Option<egui::TextureHandle> {
     let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
     let width = code.width();

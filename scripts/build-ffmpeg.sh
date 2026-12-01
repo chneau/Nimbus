@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Build the minimal static FFmpeg used by the Steam Deck (Linux) build, into
-# $FFMPEG_DIR: just the H.264 decoder with VA-API. Takes ~1 minute, runs once;
-# `mise install` / `mise run setup` call it automatically.
-#
-# macOS doesn't need FFmpeg at all (VideoToolbox is used directly).
 set -euo pipefail
 
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -13,7 +8,6 @@ fi
 
 VERSION=9.0.2
 SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
-# Bump when the configure flags below change, to force a rebuild.
 CONFIG_REV=2
 
 PREFIX="${FFMPEG_DIR:?FFMPEG_DIR is not set - run this through mise (mise run ffmpeg)}"

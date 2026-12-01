@@ -1,18 +1,3 @@
-//! A local stand-in for the xCloud / xHome streaming backend, for end-to-end
-//! testing without a console or Microsoft account.
-//!
-//! * serves the GSSV REST endpoints used by the client (plain HTTP);
-//! * answers the client's WebRTC offer with str0m and streams a looping
-//!   H.264 file (Annex-B with AUD NALs) + an Opus file;
-//! * speaks the data-channel protocols: handshake ack, rumble when (A) is
-//!   pressed, a console dialog when (Y) is pressed, logs input.
-//!
-//! ```text
-//! scripts/mock-media.sh
-//! cargo run -p xcloud --example mock_server -- target/mock-media 8085
-//! NIMBUS_MOCK=http://127.0.0.1:8085 cargo run -p nimbus
-//! ```
-
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -92,7 +77,7 @@ fn ogg_opus_packets(data: &[u8]) -> Vec<Vec<u8>> {
         }
         i = off;
     }
-    packets.into_iter().skip(2).collect() // OpusHead, OpusTags
+    packets.into_iter().skip(2).collect()
 }
 
 fn main() {
@@ -124,7 +109,6 @@ fn main() {
     tracing::info!("mock GSSV API on http://127.0.0.1:{port}");
 
     loop {
-        // Wait for an offer.
         let offer = loop {
             if let Some(o) = shared.lock().unwrap().offer.take() {
                 break o;
@@ -194,7 +178,6 @@ fn run_session(
     let mut connected_at: Option<Instant> = None;
 
     loop {
-        // Remote candidates from /ice.
         {
             let s = shared.lock().unwrap();
             for c in s.remote_candidates.iter().skip(added_candidates) {
@@ -206,7 +189,6 @@ fn run_session(
             added_candidates = s.remote_candidates.len();
         }
 
-        // Drain.
         let timeout = loop {
             match rtc.poll_output()? {
                 Output::Timeout(t) => break t,
@@ -254,7 +236,6 @@ fn run_session(
                                             ch.write(false, ack.as_bytes())?;
                                         }
                                         handshake = true;
-                                        // Tell the client the stream size.
                                         if let Some((input, _)) =
                                             channels.iter().find(|(_, l)| l == "input")
                                             && let Some(mut ch) = rtc.channel(*input)
@@ -278,7 +259,6 @@ fn run_session(
                                 let v: Value = serde_json::from_slice(&d.data).unwrap_or_default();
                                 tracing::info!(msg = %v, "control");
                                 if v["message"] == "videoKeyframeRequested" {
-                                    // Jump to the next IDR.
                                     if let Some(i) = (0..aus.len())
                                         .map(|k| (au_idx + k) % aus.len())
                                         .find(|&k| is_idr(&aus[k]))
@@ -312,7 +292,6 @@ fn run_session(
                                             );
                                             let pressed = buttons & !last_buttons;
                                             if pressed & button::A != 0 {
-                                                // Rumble: 60% / 100%, 300 ms.
                                                 let vib = [
                                                     128u8, 0, 0, 0, 60, 100, 0, 30, 0x2c, 0x01, 0,
                                                     0, 0,
@@ -353,7 +332,6 @@ fn run_session(
             }
         };
 
-        // Media pacing.
         let now = Instant::now();
         if handshake && connected_at.is_some() {
             if let Some(mid) = video_mid
@@ -372,7 +350,7 @@ fn run_session(
                         au_idx = (au_idx + 1) % aus.len();
                     }
                 }
-                continue; // drain after mutation
+                continue;
             }
             if let Some(mid) = audio_mid
                 && now >= next_audio

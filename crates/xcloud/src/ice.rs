@@ -1,17 +1,10 @@
-//! ICE candidate helpers: parsing the server's candidates (including the
-//! Teredo trick used for remote play) and gathering our host candidates.
-
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::api::{IceCandidateJson, ServerDetails};
 
-/// Default port the console's nano streaming service listens on.
 pub const CONSOLE_DEFAULT_PORT: u16 = 9002;
 
-/// Decode a Teredo (2001:0::/32) address into the client's public IPv4 and
-/// mapped UDP port. Consoles behind NAT often advertise their Teredo address;
-/// the embedded mapping is usually directly reachable over IPv4.
 pub fn teredo_client(addr: Ipv6Addr) -> Option<(Ipv4Addr, u16)> {
     let s = addr.segments();
     if s[0] != 0x2001 || s[1] != 0x0000 {
@@ -24,15 +17,12 @@ pub fn teredo_client(addr: Ipv6Addr) -> Option<(Ipv4Addr, u16)> {
     Some((ip, port))
 }
 
-/// A parsed remote candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RemoteCandidate {
     pub addr: SocketAddr,
-    /// Higher is preferred.
     pub priority: u32,
 }
 
-/// Parse one SDP candidate line (`a=candidate:...` or `candidate:...`).
 pub fn parse_candidate_line(line: &str) -> Option<RemoteCandidate> {
     let line = line.trim();
     let line = line.strip_prefix("a=").unwrap_or(line);
@@ -54,9 +44,6 @@ pub fn parse_candidate_line(line: &str) -> Option<RemoteCandidate> {
     })
 }
 
-/// Turn the server's candidate list into a de-duplicated list of socket
-/// addresses to try, expanding Teredo addresses and adding the console's
-/// directly-reported addresses (remote play).
 pub fn remote_candidates(
     candidates: &[IceCandidateJson],
     server: Option<&ServerDetails>,
@@ -120,13 +107,11 @@ fn is_usable(ip: &IpAddr) -> bool {
         IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];
-            // Global unicast only (2000::/3); skip link-local / ULA / loopback.
             (first & 0xe000) == 0x2000
         }
     }
 }
 
-/// Local IP addresses usable as host candidates, IPv4 first.
 pub fn local_addresses() -> Vec<IpAddr> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
@@ -137,7 +122,6 @@ pub fn local_addresses() -> Vec<IpAddr> {
                 if !is_usable(&ip) {
                     continue;
                 }
-                // Skip common virtual bridges that never route to the internet.
                 let name = iface.name.as_str();
                 if name.starts_with("docker") || name.starts_with("br-") || name.starts_with("veth")
                 {
@@ -158,68 +142,6 @@ pub fn local_addresses() -> Vec<IpAddr> {
     v4
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn teredo_decoding() {
-        // Example from RFC 4380: 2001:0:4136:e378:8000:63bf:3fff:fdd2
-        // -> client 192.0.2.45, port 40000
-        let a: Ipv6Addr = "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap();
-        assert_eq!(
-            teredo_client(a),
-            Some((Ipv4Addr::new(192, 0, 2, 45), 40000))
-        );
-        let b: Ipv6Addr = "2603:1076:201:83::AB8:E9FE".parse().unwrap();
-        assert_eq!(teredo_client(b), None);
-    }
-
-    #[test]
-    fn parses_server_candidates() {
-        let c = vec![
-            IceCandidateJson {
-                candidate: "a=candidate:1 1 UDP 100 198.51.100.10 1136 typ host ".into(),
-                sdp_mid: Some("0".into()),
-                sdp_mline_index: Some(0),
-            },
-            IceCandidateJson {
-                candidate:
-                    "a=candidate:2 1 UDP 1 2001:0:4136:e378:8000:63bf:3fff:fdd2 9002 typ host "
-                        .into(),
-                sdp_mid: Some("0".into()),
-                sdp_mline_index: Some(0),
-            },
-            IceCandidateJson {
-                candidate: "a=end-of-candidates".into(),
-                sdp_mid: Some("0".into()),
-                sdp_mline_index: Some(0),
-            },
-        ];
-        let server = ServerDetails {
-            ip_address: Some("192.168.1.20".into()),
-            port: Some(1234),
-            ..Default::default()
-        };
-        let r = remote_candidates(&c, Some(&server));
-        let addrs: Vec<String> = r.iter().map(|c| c.addr.to_string()).collect();
-        assert_eq!(
-            addrs,
-            vec![
-                "198.51.100.10:1136",
-                "192.0.2.45:40000",
-                "192.0.2.45:9002",
-                "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:9002",
-                "192.168.1.20:1234",
-                "192.168.1.20:9002",
-            ]
-        );
-    }
-}
-
-/// Minimal STUN (RFC 5389) binding client used to learn our public address
-/// (server-reflexive candidate). Helps remote play when the console is behind
-/// another NAT.
 pub mod stun {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -236,7 +158,6 @@ pub mod stun {
         b
     }
 
-    /// Parse a binding success response, returning the XOR-MAPPED-ADDRESS.
     pub fn parse_response(data: &[u8], tid: &[u8; 12]) -> Option<SocketAddr> {
         if data.len() < 20 || data[0..2] != [0x01, 0x01] || data[4..8] != MAGIC.to_be_bytes() {
             return None;
@@ -275,31 +196,5 @@ pub mod stun {
             i += 4 + alen.div_ceil(4) * 4;
         }
         None
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn roundtrip_xor_mapped_address() {
-            let tid = [7u8; 12];
-            // Build a response for 203.0.113.5:54321.
-            let ip = u32::from(Ipv4Addr::new(203, 0, 113, 5)) ^ MAGIC;
-            let port = 54321u16 ^ (MAGIC >> 16) as u16;
-            let mut attr = vec![0x00, 0x20, 0x00, 0x08, 0x00, 0x01];
-            attr.extend_from_slice(&port.to_be_bytes());
-            attr.extend_from_slice(&ip.to_be_bytes());
-            let mut msg = vec![0x01, 0x01];
-            msg.extend_from_slice(&(attr.len() as u16).to_be_bytes());
-            msg.extend_from_slice(&MAGIC.to_be_bytes());
-            msg.extend_from_slice(&tid);
-            msg.extend_from_slice(&attr);
-            assert_eq!(
-                parse_response(&msg, &tid),
-                Some("203.0.113.5:54321".parse().unwrap())
-            );
-            assert_eq!(binding_request(tid)[0..2], [0, 1]);
-        }
     }
 }

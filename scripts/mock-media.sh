@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Generate the test media used by the mock xCloud server (needs ffmpeg with
-# libx264 + libopus). Usage: scripts/mock-media.sh [out_dir]
 set -euo pipefail
 OUT="${1:-target/mock-media}"
 mkdir -p "$OUT"

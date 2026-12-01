@@ -1,11 +1,3 @@
-//! H.264 decoding on the Steam Deck: FFmpeg's decoder with VA-API.
-//!
-//! * hardware decode through VA-API, automatic fallback to software;
-//! * `AV_CODEC_FLAG_LOW_DELAY`: a frame comes out for every frame that goes in
-//!   (no reorder buffering);
-//! * software decode uses slice threading only (frame threading would add one
-//!   frame of latency per thread).
-
 use std::ffi::CStr;
 use std::ptr;
 
@@ -33,7 +25,6 @@ pub struct VideoDecoder {
     consecutive_errors: u32,
 }
 
-// The raw pointers are only touched by the owning thread.
 unsafe impl Send for VideoDecoder {}
 
 unsafe extern "C" fn pick_hw_format(
@@ -71,7 +62,6 @@ fn av_err(code: i32) -> String {
 }
 
 impl VideoDecoder {
-    /// VA-API when available (Steam Deck), software otherwise.
     pub fn new() -> Result<Self, MediaError> {
         Self::with_preference(HwPreference::Auto)
     }
@@ -164,9 +154,6 @@ impl VideoDecoder {
         self.hw_format.is_some()
     }
 
-    /// Decode one Annex-B access unit. Returns the decoded picture if one
-    /// came out (always the case for a valid frame with low-delay). Falls
-    /// back to software decoding if VA-API keeps failing.
     pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {
         let result = self.decode_inner(data, pts);
         if result.is_err() && self.is_hardware() && self.consecutive_errors > 8 {
@@ -205,7 +192,6 @@ impl VideoDecoder {
                     self.consecutive_errors += 1;
                     return Err(MediaError::Decode(av_err(ret)));
                 }
-                // Only keep the newest picture if several come out.
                 out = Some(self.extract()?);
                 ff::av_frame_unref(self.frame);
             }
@@ -216,8 +202,6 @@ impl VideoDecoder {
         }
     }
 
-    /// Number of consecutive decode errors (used to trigger a software
-    /// fallback when a hardware decoder chokes).
     pub fn consecutive_errors(&self) -> u32 {
         self.consecutive_errors
     }

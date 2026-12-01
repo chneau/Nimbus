@@ -1,6 +1,3 @@
-//! All screens. Designed to be fully usable with a controller (big targets,
-//! visible focus, no combo boxes / sliders).
-
 use std::time::Duration;
 
 use egui::{
@@ -17,8 +14,6 @@ use crate::shared::MainMsg;
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
     if app.request_focus_reset && app.focus_reset_frames == 0 {
-        // Drop focus from the previous screen (once); this screen's first
-        // widget claims it below.
         ui.ctx().memory_mut(|m| {
             if let Some(id) = m.focused() {
                 m.surrender_focus(id);
@@ -44,8 +39,6 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         Screen::Streaming => streaming(app, ui),
     }
     toast(app, ui);
-    // Keep offering focus until a widget actually took it (lists may still
-    // be loading on the first frames after a screen change), for a while.
     if app.request_focus_reset {
         app.focus_reset_frames += 1;
         if ui.ctx().memory(|m| m.focused().is_some()) || app.focus_reset_frames > 600 {
@@ -64,8 +57,6 @@ fn big_button(ui: &mut Ui, text: &str) -> egui::Response {
             .corner_radius(10.0),
     )
 }
-
-// ---------------------------------------------------------------- login
 
 fn login(app: &mut App, ui: &mut Ui) {
     let mut action_login = false;
@@ -174,8 +165,6 @@ fn login(app: &mut App, ui: &mut Ui) {
         app.request_focus_reset = true;
     }
 }
-
-// ----------------------------------------------------------------- home
 
 fn home(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("top")
@@ -558,7 +547,6 @@ fn cloud(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// A row of mutually-exclusive options (controller friendly).
 fn choice<T: PartialEq + Copy>(
     ui: &mut Ui,
     label: &str,
@@ -738,8 +726,6 @@ fn settings(app: &mut App, ui: &mut Ui) {
     }
 }
 
-// ----------------------------------------------------------- connecting
-
 fn connecting(app: &mut App, ui: &mut Ui) {
     let Screen::Connecting(c) = &app.screen else {
         return;
@@ -773,8 +759,6 @@ fn connecting(app: &mut App, ui: &mut Ui) {
         app.end_stream(Some("Cancelled".into()));
     }
 }
-
-// ------------------------------------------------------------ streaming
 
 fn streaming(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();

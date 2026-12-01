@@ -1,5 +1,3 @@
-//! Opus decoding with a pure-Rust decoder (no FFI).
-
 use crate::MediaError;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -21,9 +19,6 @@ impl OpusDecoder {
         })
     }
 
-    /// Decode one packet, appending interleaved stereo f32 samples to `out`.
-    /// An empty packet runs packet-loss concealment. Returns the number of
-    /// frames (samples per channel) decoded.
     pub fn decode(&mut self, data: &[u8], out: &mut Vec<f32>) -> Result<usize, MediaError> {
         let n = self
             .inner

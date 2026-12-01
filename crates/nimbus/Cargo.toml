@@ -22,12 +22,8 @@ parking_lot.workspace = true
 directories.workspace = true
 uuid.workspace = true
 
-# Window + keyboard/mouse (X11 on Linux: Steam Deck game mode runs X11
-# clients through gamescope; desktop mode via XWayland).
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11"] }
-# Controllers: IOKit HID on macOS, evdev on Linux (Steam Input's virtual pad).
 gilrs = "0.11"
-# Audio output: CoreAudio on macOS, ALSA (→ PipeWire) on Linux.
 cpal = "0.18"
 wgpu = "30"
 egui = { version = "0.37", features = ["default_fonts"] }
@@ -39,7 +35,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 qrcode = { version = "0.14", default-features = false }
 webbrowser = "1"
 
-# Zero-copy video: wrap VideoToolbox's decoded IOSurfaces as wgpu textures.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-metal = "0.3"

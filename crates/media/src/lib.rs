@@ -1,8 +1,3 @@
-//! Media decoding for the streaming client.
-//!
-//! Supported platforms: Apple Silicon Macs (VideoToolbox) and the Steam Deck
-//! (x86_64 Linux, VA-API).
-
 #[cfg(not(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),

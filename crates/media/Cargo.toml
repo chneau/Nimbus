@@ -6,12 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# Pure-Rust Opus decoder (RFC 8251 conformant, no FFI).
 opus-decoder = "0.1"
 thiserror.workspace = true
 tracing.workspace = true
 
-# macOS: VideoToolbox / CoreVideo called directly through the system frameworks.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-core-foundation = "0.3"
@@ -20,8 +18,6 @@ objc2-core-video = "0.3"
 objc2-video-toolbox = "0.3"
 objc2-metal = "0.3"
 
-# Steam Deck: FFmpeg's H.264 decoder with VA-API, built by `mise run ffmpeg`
-# (scripts/build-ffmpeg.sh) and linked statically.
 [target.'cfg(target_os = "linux")'.dependencies]
 ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "static"] }
 libc = "0.2"

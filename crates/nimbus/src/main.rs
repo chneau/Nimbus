@@ -1,14 +1,3 @@
-//! Nimbus — native, low-latency Xbox Remote Play & Cloud Gaming client.
-//!
-//! Thread layout:
-//! * **main**: winit event loop (window, keyboard, mouse). Controller and
-//!   keyboard state goes straight to the network thread.
-//! * **gamepads**: blocks on gilrs and wakes the main loop on every change.
-//! * **ui**: egui + wgpu rendering and the app state machine.
-//! * **xcloud-net**: WebRTC (str0m) + data-channel protocols.
-//! * **video-decode** / **audio**: media decoding.
-//! * tokio workers: HTTP APIs.
-
 mod audio_out;
 mod gamepad;
 mod pipeline;
@@ -19,7 +8,6 @@ mod ui;
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -46,7 +34,6 @@ fn init_logging() {
 
 fn egui_key(key: &Key) -> Option<egui::Key> {
     match key {
-        // winit's named keys use the same names as egui ("ArrowUp", "Enter"…).
         Key::Named(n) => egui::Key::from_name(&format!("{n:?}")),
         Key::Character(c) => egui::Key::from_name(c),
         _ => None,
@@ -64,23 +51,12 @@ fn egui_modifiers(m: ModifiersState) -> egui::Modifiers {
     }
 }
 
-/// Printable text only (macOS reports function keys as private-use chars).
 fn printable(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(c))
         .collect()
 }
 
-/// Debug automation: NIMBUS_TEST_INPUT=a|y toggles that key every second
-/// while streaming.
-struct TestInput {
-    key: KeyCode,
-    at: Instant,
-    down: bool,
-}
-
-/// The main thread: owns the window and turns OS input into UI messages
-/// and controller state.
 struct Shell {
     settings: Settings,
     paths: Paths,
@@ -92,9 +68,7 @@ struct Shell {
     ui_thread: Option<JoinHandle<()>>,
     pads: Gamepads,
     modifiers: ModifiersState,
-    /// Last pointer position, in egui points.
     pointer: egui::Pos2,
-    test_input: Option<TestInput>,
     error: Option<anyhow::Error>,
 }
 
@@ -128,7 +102,6 @@ impl Shell {
         }
         let window = Arc::new(event_loop.create_window(attrs).context("create window")?);
 
-        // wgpu instance + surface are created on the main thread.
         let raw_display = window.display_handle()?.as_raw();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
@@ -156,7 +129,6 @@ impl Shell {
             std::thread::Builder::new()
                 .name("ui".into())
                 .spawn(move || {
-                    // Whatever happens to the UI thread, the app quits with it.
                     struct QuitOnExit(EventLoopProxy<AppEvent>);
                     impl Drop for QuitOnExit {
                         fn drop(&mut self) {
@@ -208,8 +180,6 @@ impl Shell {
             .is_some_and(|w| w.fullscreen().is_some())
     }
 
-    /// Steam Deck: show / hide Steam's on-screen keyboard while a text field
-    /// has focus (the same deep link SDL uses).
     fn text_input(&self, on: bool) {
         if cfg!(target_os = "linux") && std::env::var_os("SteamDeck").is_some_and(|v| v == "1") {
             let url = if on {
@@ -229,7 +199,6 @@ impl Shell {
             PhysicalKey::Code(c) => Some(c),
             PhysicalKey::Unidentified(_) => None,
         };
-        // Global hotkeys.
         if down && !ev.repeat {
             match code {
                 Some(KeyCode::F11) => {
@@ -363,25 +332,8 @@ impl ApplicationHandler<AppEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let streaming = self.shared.is_streaming();
-        let mut wake: Option<Instant> = None;
-        if let Some(t) = &mut self.test_input {
-            if streaming && t.at.elapsed() > Duration::from_secs(1) {
-                t.at = Instant::now();
-                t.down = !t.down;
-                self.pads.handle_key(t.key, t.down);
-            }
-            wake = Some(Instant::now() + Duration::from_millis(100));
-        }
-        // Push controller state to the stream (or drive the UI) once per
-        // batch of events.
         self.pads.flush(&self.shared, &self.ui_tx);
-
-        let next = match (wake, self.pads.next_tick()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        event_loop.set_control_flow(match next {
+        event_loop.set_control_flow(match self.pads.next_tick() {
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         });
@@ -405,15 +357,6 @@ fn main() -> Result<()> {
         .build()
         .context("create event loop")?;
     let (ui_tx, ui_rx) = unbounded::<UiMsg>();
-    let test_input = std::env::var("NIMBUS_TEST_INPUT").ok().map(|k| TestInput {
-        key: if k == "y" {
-            KeyCode::KeyY
-        } else {
-            KeyCode::Enter
-        },
-        at: Instant::now(),
-        down: false,
-    });
     let mut shell = Shell {
         shared: Arc::new(Shared::new(settings.deadzone)),
         settings,
@@ -426,12 +369,9 @@ fn main() -> Result<()> {
         pads: Gamepads::new(),
         modifiers: ModifiersState::empty(),
         pointer: egui::Pos2::ZERO,
-        test_input,
         error: None,
     };
     event_loop.run_app(&mut shell)?;
-    // On platforms where `run_app` returns: make sure the UI thread is gone
-    // before the window is dropped.
     if let Some(t) = shell.ui_thread.take() {
         let _ = shell.ui_tx.send(UiMsg::Quit);
         let _ = t.join();
