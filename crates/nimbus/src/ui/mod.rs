@@ -256,11 +256,13 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             continue;
         }
 
-        for nav in navs.drain(..) {
+        if let Some(nav) = navs.first().copied() {
+            navs.remove(0);
             if !app.on_nav(nav) {
                 apply_nav(&mut app, nav, &mut events);
             }
         }
+        let navs_pending = !navs.is_empty();
 
         let (w, h) = renderer.size();
         let mut raw = egui::RawInput {
@@ -274,6 +276,20 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             max_texture_side: Some(8192),
             ..Default::default()
         };
+        let keyboard_focus = raw.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::ArrowUp
+                        | Key::ArrowDown
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::Tab,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
         if let Some(vp) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
             vp.native_pixels_per_point = Some(scale);
         } else {
@@ -286,7 +302,10 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             );
         }
 
-        let output = ctx.run_ui(raw, |ui| views::draw(&mut app, ui));
+        let mut focus_moved = false;
+        let output = ctx.run_ui(raw, |ui| {
+            focus_moved = views::draw(&mut app, ui);
+        });
 
         let wants_text = output.platform_output.ime.is_some();
         if wants_text != text_input_active {
@@ -304,6 +323,9 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             .map(|v| v.repaint_delay)
             .unwrap_or(Duration::MAX);
         next_repaint = (delay < Duration::from_secs(3600)).then(|| Instant::now() + delay);
+        if focus_moved || navs_pending || keyboard_focus {
+            next_repaint = Some(Instant::now());
+        }
 
         let ppp = output.pixels_per_point;
         let draw_video = app.is_streaming();

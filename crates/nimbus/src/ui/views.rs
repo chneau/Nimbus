@@ -13,7 +13,8 @@ use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM};
 use crate::settings::PresentPref;
 use crate::shared::MainMsg;
 
-pub fn draw(app: &mut App, ui: &mut Ui) {
+pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
+    let focus_moved = !app.pending_focus_moves.is_empty();
     if app.request_focus_reset && app.focus_reset_frames == 0 {
         ui.ctx().memory_mut(|m| {
             if let Some(id) = m.focused() {
@@ -49,6 +50,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     if !app.request_focus_reset {
         app.focus_reset_frames = 0;
     }
+    focus_moved
 }
 
 fn big_button(ui: &mut Ui, text: &str) -> egui::Response {
