@@ -102,9 +102,10 @@ minimal static FFmpeg (H.264 decoder + VA-API, built from source), and
 writes `target/deck/nimbus` plus a tarball (and an AppImage when
 `appimagetool` is available). `mise run release:deck [tag]` builds the same
 artifact, writes `SHA256SUMS`, and publishes it with generated release notes.
-The binary only depends on glibc, libva, libdrm, libudev and libasound (all
-present on SteamOS; ALSA is routed to PipeWire); the X11 libraries are loaded
-at runtime. Then:
+On SteamOS/gamescope the UI scale is pinned to 1 so the 1280×800 layout is
+correct without environment variables. The binary only depends on glibc,
+libva, libdrm, libudev and libasound (all present on SteamOS; ALSA is routed to
+PipeWire); the X11 libraries are loaded at runtime. Then:
 
 1. Desktop Mode → copy `target/deck/nimbus` to e.g. `~/Applications`.
 2. Steam → *Add a Non-Steam Game* → pick it.

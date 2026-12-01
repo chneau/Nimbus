@@ -22,6 +22,26 @@ use crate::gamepad::Gamepads;
 use crate::settings::{Paths, Settings};
 use crate::shared::{AppEvent, MainMsg, MainTx, Shared, UiInput, UiMsg};
 
+fn set_deck_scale() {
+    if !cfg!(target_os = "linux") || std::env::var_os("WINIT_X11_SCALE_FACTOR").is_some() {
+        return;
+    }
+    let is =
+        |key: &str, value: &str| std::env::var(key).is_ok_and(|v| v.eq_ignore_ascii_case(value));
+    let gamescope = std::env::var_os("SteamDeck").is_some()
+        || std::env::var_os("SteamOS").is_some()
+        || std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || is("XDG_SESSION_DESKTOP", "gamescope")
+        || is("DESKTOP_SESSION", "gamescope")
+        || std::fs::read_to_string("/etc/os-release")
+            .is_ok_and(|s| s.lines().any(|l| l == "ID=steamos"));
+    if gamescope {
+        unsafe {
+            std::env::set_var("WINIT_X11_SCALE_FACTOR", "1");
+        }
+    }
+}
+
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -345,6 +365,7 @@ impl ApplicationHandler<AppEvent> for Shell {
 }
 
 fn main() -> Result<()> {
+    set_deck_scale();
     init_logging();
     let paths = Paths::new();
     let settings = Settings::load(&paths.settings());
