@@ -44,11 +44,11 @@ if [[ ! -f "$TARBALL" ]]; then
   echo "Build did not produce a Linux tarball." >&2
   exit 1
 fi
-SUMS=target/deck/SHA256SUMS
+SUMS=target/SHA256SUMS
 if command -v sha256sum >/dev/null; then
-  (cd target/deck && sha256sum "$(basename "$TARBALL")" > SHA256SUMS)
+  (cd "$(dirname "$TARBALL")" && sha256sum "$(basename "$TARBALL")") > "$SUMS"
 else
-  (cd target/deck && shasum -a 256 "$(basename "$TARBALL")" > SHA256SUMS)
+  (cd "$(dirname "$TARBALL")" && shasum -a 256 "$(basename "$TARBALL")") > "$SUMS"
 fi
 
 FILES=("$TARBALL" "$SUMS")
