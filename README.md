@@ -140,7 +140,7 @@ Debug environment variables:
 | `NIMBUS_MUTE=1` | never open an audio device (implied by `NIMBUS_SCREENSHOT`, so screenshots are silent) |
 | `NIMBUS_HOME=<dir>` | config/cache directory (default: platform config dir) |
 | `NIMBUS_TAB=cloud\|settings` | start on another tab |
-| `RUST_LOG=info,xcloud=debug` | verbose protocol logging (SDP, ICE, data channels) |
+| `RUST_LOG=info,nimbus=debug,xcloud=debug` | verbose stream, keyframe and protocol logging |
 
 ## Settings
 
@@ -187,8 +187,8 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
 * The protocol implementation follows Greenlight / xbox-xcloud-player and
   Better xCloud, and is validated against a real captured xCloud SDP answer
   and the local mock server. It hasn't been run against Microsoft's live
-  servers yet. Run with `RUST_LOG=info,xcloud=debug` and open an issue with
-  the log if something fails.
+  servers yet. Run with `RUST_LOG=info,nimbus=debug,xcloud=debug` and open an
+  issue with the log if something fails.
 * Input protocol v7 (1-byte report type) and v8+ are both supported. The
   version is taken from the server's SDP answer.
 * Not implemented yet: voice chat (microphone), touch controls, native

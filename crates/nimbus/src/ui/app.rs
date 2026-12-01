@@ -778,6 +778,12 @@ impl App {
         matches!(self.screen, Screen::Streaming)
     }
 
+    pub fn video_stalled(&self, after: Duration) -> bool {
+        self.stream.as_ref().is_some_and(|s| {
+            s.first_frame.is_some() && s.present_times.back().is_some_and(|t| t.elapsed() >= after)
+        })
+    }
+
     pub fn take_picture(&mut self) -> Option<DecodedPicture> {
         let s = self.stream.as_ref()?;
         s.video.as_ref()?.mailbox.take()

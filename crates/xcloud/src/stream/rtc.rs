@@ -25,6 +25,7 @@ use crate::protocol::messages::{self, MessageEvent};
 const WAKER_TOKEN: Token = Token(usize::MAX);
 const GAMEPAD_HEARTBEAT: Duration = Duration::from_millis(16);
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const VIDEO_KEYFRAME_WAIT: Duration = Duration::from_millis(700);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_GAMEPADS: usize = 4;
 const ICE_DISCONNECT_GRACE: Duration = Duration::from_secs(10);
@@ -204,7 +205,7 @@ struct Driver {
     ice_down_since: Option<Instant>,
     connected_at: Option<Instant>,
     last_video: Instant,
-    video_waiting_keyframe: bool,
+    video_waiting_keyframe: Option<Instant>,
 
     encoder: InputEncoder,
     pads: [Option<GamepadState>; MAX_GAMEPADS],
@@ -252,7 +253,7 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         ice_down_since: None,
         connected_at: None,
         last_video: epoch,
-        video_waiting_keyframe: false,
+        video_waiting_keyframe: None,
         encoder: InputEncoder::with_version(init.input_version),
         pads: [None; MAX_GAMEPADS],
         pads_dirty: false,
@@ -729,14 +730,25 @@ impl Driver {
     fn on_media(&mut self, d: MediaData) {
         let rtp_timestamp = d.time.numer() as u32;
         if d.mid == self.video_mid {
-            self.last_video = Instant::now();
+            let now = Instant::now();
+            self.last_video = now;
             let keyframe =
                 matches!(d.codec_extra, str0m::format::CodecExtra::H264(e) if e.is_keyframe);
-            if self.video_waiting_keyframe && !keyframe {
-                return;
-            }
             if keyframe {
-                self.video_waiting_keyframe = false;
+                if self.video_waiting_keyframe.take().is_some() {
+                    tracing::info!("video keyframe received; resuming");
+                }
+            } else if let Some(since) = self.video_waiting_keyframe {
+                let wait = now.duration_since(since);
+                if wait < VIDEO_KEYFRAME_WAIT {
+                    self.request_keyframe(false);
+                    return;
+                }
+                self.video_waiting_keyframe = None;
+                tracing::warn!(
+                    wait_ms = wait.as_millis(),
+                    "video keyframe wait timed out; resuming"
+                );
             }
             if !d.contiguous && !keyframe {
                 self.stats.packets_lost_total += 1;
@@ -752,8 +764,11 @@ impl Driver {
             match self.sinks.video.try_send(frame) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
-                    self.video_waiting_keyframe = true;
-                    self.request_keyframe(true);
+                    if self.video_waiting_keyframe.is_none() {
+                        self.video_waiting_keyframe = Some(now);
+                        tracing::warn!("video queue full; waiting for keyframe");
+                        self.request_keyframe(true);
+                    }
                 }
                 Err(TrySendError::Disconnected(_)) => self.fail("The video pipeline stopped"),
             }

@@ -140,6 +140,8 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
     let mut pending_pic: Option<DecodedPicture> = None;
     let mut text_input_active = false;
     let mut present_pref = app.settings.present;
+    let mut last_stall_paint = Instant::now();
+    let mut stall_logged = false;
     let mut screenshot: Option<(std::path::PathBuf, Instant)> =
         std::env::var("NIMBUS_SCREENSHOT").ok().map(|v| {
             let mut it = v.splitn(2, ',');
@@ -186,7 +188,10 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
                     scale = s.max(0.5);
                     woke = true;
                 }
-                UiMsg::Nav(n) => navs.push(n),
+                UiMsg::Nav(n) => {
+                    navs.push(n);
+                    woke = true;
+                }
                 UiMsg::ToggleMenu => {
                     if app.is_streaming() {
                         app.toggle_menu();
@@ -233,8 +238,21 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         }
         renderer.set_sharpness(app.settings.sharpness);
 
+        let stalled = app.video_stalled(Duration::from_millis(250));
+        let stall_due = stalled && last_stall_paint.elapsed() >= Duration::from_millis(250);
+        if stall_due {
+            last_stall_paint = Instant::now();
+        }
+        if stalled && !stall_logged {
+            tracing::warn!("video stalled; holding last frame");
+            stall_logged = true;
+        } else if !stalled && stall_logged {
+            tracing::info!("video resumed");
+            stall_logged = false;
+        }
+
         let due = next_repaint.is_some_and(|t| Instant::now() >= t);
-        if !(woke || due || pending_pic.is_some() || !events.is_empty() || !navs.is_empty()) {
+        if !(woke || due || stall_due || pending_pic.is_some() || !events.is_empty()) {
             continue;
         }
 

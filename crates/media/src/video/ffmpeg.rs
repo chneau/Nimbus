@@ -174,31 +174,60 @@ impl VideoDecoder {
             (*pkt).size = data.len() as i32;
             (*pkt).pts = pts;
             (*pkt).dts = pts;
-            let ret = ff::avcodec_send_packet(self.ctx, pkt);
-            (*pkt).data = ptr::null_mut();
-            (*pkt).size = 0;
-            if ret < 0 && ret != ff::AVERROR(libc::EAGAIN) {
-                self.consecutive_errors += 1;
-                return Err(MediaError::Decode(av_err(ret)));
-            }
-
             let mut out = None;
             loop {
-                let ret = ff::avcodec_receive_frame(self.ctx, self.frame);
-                if ret == ff::AVERROR(libc::EAGAIN) || ret == ff::AVERROR_EOF {
-                    break;
+                let ret = ff::avcodec_send_packet(self.ctx, pkt);
+                if ret == ff::AVERROR(libc::EAGAIN) {
+                    if !self.drain_frames(&mut out)? {
+                        (*pkt).data = ptr::null_mut();
+                        (*pkt).size = 0;
+                        return Ok(None);
+                    }
+                    continue;
                 }
+                (*pkt).data = ptr::null_mut();
+                (*pkt).size = 0;
                 if ret < 0 {
                     self.consecutive_errors += 1;
                     return Err(MediaError::Decode(av_err(ret)));
                 }
-                out = Some(self.extract()?);
-                ff::av_frame_unref(self.frame);
+                break;
             }
+
+            self.drain_frames(&mut out)?;
             if out.is_some() {
                 self.consecutive_errors = 0;
             }
             Ok(out)
+        }
+    }
+
+    fn drain_frames(&mut self, out: &mut Option<VideoFrame>) -> Result<bool, MediaError> {
+        unsafe {
+            let mut got = false;
+            loop {
+                let ret = ff::avcodec_receive_frame(self.ctx, self.frame);
+                if ret == ff::AVERROR(libc::EAGAIN) || ret == ff::AVERROR_EOF {
+                    return Ok(got);
+                }
+                if ret < 0 {
+                    ff::av_frame_unref(self.frame);
+                    self.consecutive_errors += 1;
+                    return Err(MediaError::Decode(av_err(ret)));
+                }
+                let frame = self.extract();
+                ff::av_frame_unref(self.frame);
+                match frame {
+                    Ok(frame) => {
+                        *out = Some(frame);
+                        got = true;
+                    }
+                    Err(e) => {
+                        self.consecutive_errors += 1;
+                        return Err(e);
+                    }
+                }
+            }
         }
     }
 
