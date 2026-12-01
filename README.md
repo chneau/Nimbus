@@ -102,6 +102,12 @@ Plain `cargo …` commands work too inside a mise-activated shell.
 
 ### Steam Deck
 
+This fork also ships **prebuilt Deck binaries**: grab
+`nimbus-linux-x86_64.tar.gz` from
+[Releases](https://github.com/chneau/Nimbus/releases) (built in the
+`Steam Deck build` GitHub Actions workflow), or build the same artifact with
+`mise run deck:build`.
+
 `mise run deck:build` (needs Docker, e.g. OrbStack / Docker Desktop) builds in
 an Ubuntu 22.04 container (glibc 2.35), using the same mise toolchain plus a
 minimal static FFmpeg (H.264 decoder + VA-API, built from source), and

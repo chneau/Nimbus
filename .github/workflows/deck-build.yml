@@ -1,0 +1,50 @@
+name: Steam Deck build
+
+# Builds the x86_64 Linux / Steam Deck release in the same Ubuntu 22.04
+# container the project uses locally, so the binary stays compatible with
+# SteamOS 3.x (glibc 2.35).
+#
+# Run manually from the Actions tab, or push a tag (e.g. v0.1.0-deck) to
+# attach the tarball to a GitHub release.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  deck:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the Linux build container
+        run: docker build --platform linux/amd64 -t nimbus-build packaging/linux
+
+      - name: Build the Steam Deck binary
+        run: ./packaging/linux/docker-run.sh packaging/linux/build.sh
+
+      - name: Smoke check
+        run: |
+          file target/deck/nimbus
+          test -x target/deck/nimbus
+          test -s target/deck/nimbus-linux-x86_64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimbus-steamdeck
+          path: |
+            target/deck/nimbus
+            target/deck/nimbus-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/deck/nimbus-linux-x86_64.tar.gz
