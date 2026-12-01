@@ -84,6 +84,7 @@ self-contained.
 | `mise run dmg:macos` | `target/Nimbus-<version>-macos-arm64.dmg` (drag-to-Applications installer) |
 | `mise run release:macos` | build the DMG and publish GitHub release `v<version>` with generated notes (`--draft` / `--prerelease` pass through) |
 | `mise run deck:build` | Steam Deck (x86_64 Linux) release in Docker → `target/deck/` |
+| `mise run release:deck` | build and publish the Steam Deck tarball as a GitHub release (optional tag argument) |
 | `mise run ffmpeg` / `setup` | Steam Deck build only: static FFmpeg (H.264 + VA-API); a no-op on macOS |
 
 Plain `cargo …` commands work too inside a mise-activated shell.
@@ -92,17 +93,18 @@ Plain `cargo …` commands work too inside a mise-activated shell.
 
 This fork also ships **prebuilt Deck binaries**: grab
 `nimbus-linux-x86_64.tar.gz` from
-[Releases](https://github.com/chneau/Nimbus/releases) (built in the
-`Steam Deck build` GitHub Actions workflow), or build the same artifact with
-`mise run deck:build`.
+[Releases](https://github.com/chneau/Nimbus/releases), or build the same
+artifact with `mise run deck:build`.
 
 `mise run deck:build` (needs Docker, e.g. OrbStack / Docker Desktop) builds in
 an Ubuntu 22.04 container (glibc 2.35), using the same mise toolchain plus a
 minimal static FFmpeg (H.264 decoder + VA-API, built from source), and
 writes `target/deck/nimbus` plus a tarball (and an AppImage when
-`appimagetool` is available). The binary only depends on glibc, libva, libdrm,
-libudev and libasound (all present on SteamOS; ALSA is routed to PipeWire);
-the X11 libraries are loaded at runtime. Then:
+`appimagetool` is available). `mise run release:deck [tag]` builds the same
+artifact, writes `SHA256SUMS`, and publishes it with generated release notes.
+The binary only depends on glibc, libva, libdrm, libudev and libasound (all
+present on SteamOS; ALSA is routed to PipeWire); the X11 libraries are loaded
+at runtime. Then:
 
 1. Desktop Mode → copy `target/deck/nimbus` to e.g. `~/Applications`.
 2. Steam → *Add a Non-Steam Game* → pick it.

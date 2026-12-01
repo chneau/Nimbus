@@ -23,10 +23,9 @@ Committed artefacts are code, configuration and the two allowed documents.
   substitute for reading the code.
 - **FORBIDDEN**: tests in every form — no `tests/` or `__tests__/` tree, no
   `#[cfg(test)]` module, `#[test]`, `#[ignore]`, test helper, fixture, test
-  project, suite, harness or runner. There is no test task in `mise.toml` and
-  no test workflow. Verify by running the changed surface from a throwaway
-  script under gitignored `tmp/`, then delete it. Test-shaped code is never
-  committed.
+  project, suite, harness or runner. There is no test task in `mise.toml`. Verify
+  by running the changed surface from a throwaway script under gitignored
+  `tmp/`, then delete it. Test-shaped code is never committed.
 - **FORBIDDEN**: any comment — line, block, doc, module doc, banner
   (`// ----`, `# ---`, `// ====`), explanatory note, `// SAFETY:` or
   `// TODO` in any language. If a fact matters, encode it in names, types,
@@ -194,9 +193,9 @@ Non-negotiable invariants:
 - Packaging scripts (`packaging/macos`, `packaging/linux`) own `.app`, DMG,
   Deck tarball and checksum creation. Do not hand-edit their output or commit
   `target/`.
-- Release tasks (`mise run release:macos`, the Deck workflow) own versions,
-  tags and published notes. Do not move a release tag or bump the version by
-  hand unless asked.
+- Release tasks (`mise run release:macos`, `mise run release:deck`) own
+  versions, tags and published notes. Do not move a release tag or bump the
+  version by hand unless asked.
 
 ## 5. Protocol and Media Changes
 
@@ -229,7 +228,7 @@ There is no test suite. A change is proved by running the changed surface.
 | `xcloud` protocol/auth/API | `cargo build -p xcloud`, `RUST_LOG=xcloud=debug` against `mise run mock` |
 | `media` decoder | `cargo build -p nimbus-media`; measure with a throwaway `tmp/` harness |
 | app, UI, renderer, input | `cargo build -p nimbus`, then `mise run mock` and drive the actual screen |
-| packaging / Deck | `mise run bundle:macos` or `mise run deck:build` |
+| packaging / Deck | `mise run bundle:macos`, `mise run deck:build` or `mise run release:deck` |
 | before push | `mise run lint` and the builds for every touched crate |
 
 - **REQUIRED**: exercise the changed surface. For UI and streaming, use

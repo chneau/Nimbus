@@ -86,3 +86,8 @@ run = "docker build --platform linux/amd64 -t nimbus-build packaging/linux"
 description = "Build the Steam Deck (x86_64) release in Docker → target/deck/"
 depends = ["deck:image"]
 run = "packaging/linux/docker-run.sh packaging/linux/build.sh"
+
+[tasks."release:deck"]
+description = "Build and publish the Steam Deck release to GitHub (tag argument optional)"
+depends = ["deck:image"]
+run = "packaging/linux/release.sh"
