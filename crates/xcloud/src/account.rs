@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::auth::{Auth, MsaToken, Offering, RP_GSSV, RP_XBOXLIVE, StreamToken, XblToken};
 use crate::error::{Error, Result};
+
+const CLOUD_UNAVAILABLE_RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredAccount {
@@ -22,7 +25,7 @@ struct Cache {
     web_xsts: Option<XblToken>,
     xhome: Option<StreamToken>,
     xcloud: Option<(Offering, StreamToken)>,
-    xcloud_unavailable: bool,
+    xcloud_unavailable: Option<Instant>,
 }
 
 pub struct Account {
@@ -185,33 +188,55 @@ impl Account {
     }
 
     pub async fn xcloud_token(&self) -> Result<Option<(Offering, StreamToken)>> {
+        let now = Instant::now();
         {
-            let cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().await;
             if let Some((o, t)) = cache.xcloud.as_ref().filter(|(_, t)| t.is_fresh()) {
                 return Ok(Some((*o, t.clone())));
             }
-            if cache.xcloud_unavailable {
-                return Ok(None);
+            if let Some(at) = cache.xcloud_unavailable {
+                if now.duration_since(at) < CLOUD_UNAVAILABLE_RETRY {
+                    return Ok(None);
+                }
+                cache.xcloud_unavailable = None;
             }
         }
         let xsts = self.gssv_xsts().await?;
+        let mut unavailable = None;
         for offering in [Offering::XCloud, Offering::XCloudF2p] {
             match self.auth.gssv_login(offering, &xsts.token).await {
                 Ok(t) => {
                     self.cache.lock().await.xcloud = Some((offering, t.clone()));
                     return Ok(Some((offering, t)));
                 }
-                Err(Error::Http { status, .. }) if (400..500).contains(&status) => {
-                    tracing::info!(
-                        offering = offering.id(),
-                        status,
-                        "xCloud offering unavailable"
-                    );
+                Err(e) => {
+                    let status = match &e {
+                        Error::Http { status, .. } => *status,
+                        _ => 0,
+                    };
+                    if status == 401 {
+                        self.invalidate().await;
+                        return Err(Error::ReauthRequired("xCloud login rejected".into()));
+                    }
+                    if status == 429 || status >= 500 {
+                        return Err(e);
+                    }
+                    if (400..500).contains(&status) {
+                        unavailable = Some(now);
+                        tracing::info!(
+                            offering = offering.id(),
+                            status,
+                            "xCloud offering unavailable"
+                        );
+                        continue;
+                    }
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
             }
         }
-        self.cache.lock().await.xcloud_unavailable = true;
+        if let Some(at) = unavailable {
+            self.cache.lock().await.xcloud_unavailable = Some(at);
+        }
         Ok(None)
     }
 

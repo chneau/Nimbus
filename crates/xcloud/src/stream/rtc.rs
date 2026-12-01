@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, TrySendError, unbounded};
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
 use str0m::channel::ChannelId;
@@ -27,6 +27,9 @@ const GAMEPAD_HEARTBEAT: Duration = Duration::from_millis(16);
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_GAMEPADS: usize = 4;
+const ICE_DISCONNECT_GRACE: Duration = Duration::from_secs(10);
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChannelKind {
@@ -197,8 +200,11 @@ struct Driver {
     open: Vec<ChannelKind>,
     outbox: VecDeque<(ChannelKind, bool, Vec<u8>)>,
     handshake_done: bool,
-    connected: bool,
     shutdown: bool,
+    ice_down_since: Option<Instant>,
+    connected_at: Option<Instant>,
+    last_video: Instant,
+    video_waiting_keyframe: bool,
 
     encoder: InputEncoder,
     pads: [Option<GamepadState>; MAX_GAMEPADS],
@@ -242,8 +248,11 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         open: Vec::new(),
         outbox: VecDeque::new(),
         handshake_done: false,
-        connected: false,
         shutdown: false,
+        ice_down_since: None,
+        connected_at: None,
+        last_video: epoch,
+        video_waiting_keyframe: false,
         encoder: InputEncoder::with_version(init.input_version),
         pads: [None; MAX_GAMEPADS],
         pads_dirty: false,
@@ -297,6 +306,16 @@ impl Driver {
         self.epoch.elapsed().as_secs_f64() * 1000.0
     }
 
+    fn fail(&mut self, reason: &str) {
+        if !self.shutdown {
+            let _ = self
+                .sinks
+                .events
+                .send(StreamEvent::Disconnected(reason.into()));
+            self.shutdown = true;
+        }
+    }
+
     fn run(&mut self, pending: Vec<Event>, remote: Vec<Candidate>) -> Result<()> {
         for e in pending {
             self.handle_event(e);
@@ -314,6 +333,15 @@ impl Driver {
             let mut deadline = next_timeout;
             if self.handshake_done {
                 deadline = deadline.min(self.last_gamepad_send + GAMEPAD_HEARTBEAT);
+                deadline = deadline.min(self.last_video + MEDIA_TIMEOUT);
+            }
+            if let Some(t) = self.ice_down_since {
+                deadline = deadline.min(t + ICE_DISCONNECT_GRACE);
+            }
+            if let Some(t) = self.connected_at
+                && !self.handshake_done
+            {
+                deadline = deadline.min(t + HANDSHAKE_TIMEOUT);
             }
             let wait = deadline.saturating_duration_since(now);
             match self.poll.poll(&mut events, Some(wait)) {
@@ -338,6 +366,22 @@ impl Driver {
             }
 
             let now = Instant::now();
+            if self
+                .ice_down_since
+                .is_some_and(|t| now.duration_since(t) >= ICE_DISCONNECT_GRACE)
+            {
+                self.fail("Network connection lost");
+            }
+            if self.handshake_done && now.duration_since(self.last_video) >= MEDIA_TIMEOUT {
+                self.fail("The stream stopped");
+            }
+            if !self.handshake_done
+                && self
+                    .connected_at
+                    .is_some_and(|t| now.duration_since(t) >= HANDSHAKE_TIMEOUT)
+            {
+                self.fail("The stream did not start");
+            }
             if now >= next_timeout {
                 self.rtc.handle_input(Input::Timeout(now))?;
                 next_timeout = self.drain()?;
@@ -440,7 +484,7 @@ impl Driver {
                     self.pending_keys.extend(k);
                     input_changed = true;
                 }
-                Command::RequestKeyframe => self.request_keyframe(true),
+                Command::RequestKeyframe => self.request_keyframe(false),
                 Command::DialogResult {
                     transaction_id,
                     result,
@@ -577,17 +621,15 @@ impl Driver {
         match e {
             Event::IceConnectionStateChange(state) => {
                 tracing::info!(?state, "ICE state");
-                if state == IceConnectionState::Disconnected {
-                    let _ = self
-                        .sinks
-                        .events
-                        .send(StreamEvent::Disconnected("Network connection lost".into()));
-                    self.shutdown = true;
+                if state.is_connected() {
+                    self.ice_down_since = None;
+                } else if state == IceConnectionState::Disconnected {
+                    self.ice_down_since.get_or_insert_with(Instant::now);
                 }
             }
             Event::Connected => {
                 tracing::info!("WebRTC connected (DTLS up)");
-                self.connected = true;
+                self.connected_at = Some(Instant::now());
                 let _ = self.sinks.events.send(StreamEvent::Connected);
             }
             Event::ChannelOpen(id, label) => {
@@ -633,12 +675,8 @@ impl Driver {
                 if matches!(
                     self.channels.kind(id),
                     Some(ChannelKind::Message | ChannelKind::Control)
-                ) && !self.shutdown
-                {
-                    let _ = self.sinks.events.send(StreamEvent::Disconnected(
-                        "The console closed the stream".into(),
-                    ));
-                    self.shutdown = true;
+                ) {
+                    self.fail("The console closed the stream");
                 }
             }
             Event::MediaData(d) => self.on_media(d),
@@ -691,25 +729,41 @@ impl Driver {
     fn on_media(&mut self, d: MediaData) {
         let rtp_timestamp = d.time.numer() as u32;
         if d.mid == self.video_mid {
+            self.last_video = Instant::now();
             let keyframe =
                 matches!(d.codec_extra, str0m::format::CodecExtra::H264(e) if e.is_keyframe);
+            if self.video_waiting_keyframe && !keyframe {
+                return;
+            }
+            if keyframe {
+                self.video_waiting_keyframe = false;
+            }
             if !d.contiguous && !keyframe {
                 self.stats.packets_lost_total += 1;
                 self.request_keyframe(false);
             }
-            let _ = self.sinks.video.send(EncodedVideoFrame {
+            let frame = EncodedVideoFrame {
                 data: d.data,
                 rtp_timestamp,
                 arrival: d.network_time,
                 keyframe,
                 contiguous: d.contiguous,
-            });
+            };
+            match self.sinks.video.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.video_waiting_keyframe = true;
+                    self.request_keyframe(true);
+                }
+                Err(TrySendError::Disconnected(_)) => self.fail("The video pipeline stopped"),
+            }
         } else if d.mid == self.audio_mid {
-            let _ = self.sinks.audio.send(EncodedAudioPacket {
+            let packet = EncodedAudioPacket {
                 data: d.data,
                 rtp_timestamp,
                 arrival: d.network_time,
-            });
+            };
+            let _ = self.sinks.audio.try_send(packet);
         }
     }
 

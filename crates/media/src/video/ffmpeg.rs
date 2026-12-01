@@ -104,7 +104,7 @@ impl VideoDecoder {
                 consecutive_errors: 0,
             };
             (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as i32;
-            (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST as i32;
+            (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST;
 
             if let Some((dev_type, fmt, name)) = hw {
                 let ret = ff::av_hwdevice_ctx_create(

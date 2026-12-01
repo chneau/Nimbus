@@ -2,20 +2,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
-use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, RawDisplayHandle};
 
 use crate::settings::PresentPref;
-
-#[derive(Debug, Clone, Copy)]
-pub struct SendDisplayHandle(pub RawDisplayHandle);
-unsafe impl Send for SendDisplayHandle {}
-unsafe impl Sync for SendDisplayHandle {}
-
-impl HasDisplayHandle for SendDisplayHandle {
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        Ok(unsafe { DisplayHandle::borrow_raw(self.0) })
-    }
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::Mutex;
 use xcloud::account::Account;
 use xcloud::api::{Console, GssvApi, SessionInfo, StreamKind};
@@ -93,14 +93,14 @@ pub enum Screen {
 }
 
 pub enum Backend {
-    DeviceCode(Result<DeviceCode, String>),
-    LoggedIn(Result<Arc<Account>, String>),
-    Profile(String),
-    Consoles(Result<(String, Vec<Console>), String>),
-    Cloud(Result<Option<CloudLibrary>, String>),
+    DeviceCode(u64, Result<DeviceCode, String>),
+    LoggedIn(u64, Result<Arc<Account>, String>),
+    Profile(u64, Result<String, String>),
+    Consoles(u64, Result<(String, Vec<Console>), String>),
+    Cloud(u64, Result<Option<CloudLibrary>, String>),
     StreamProgress(u64, SessionProgress),
     StreamStarted(u64, Result<StreamSession, String>),
-    AuthExpired(String),
+    AuthExpired(u64, String),
 }
 
 #[derive(Clone)]
@@ -164,6 +164,10 @@ pub struct App {
     pub show_all_games: bool,
     pub stream: Option<ActiveStream>,
     next_stream_id: u64,
+    login_task: Option<tokio::task::JoinHandle<()>>,
+    login_epoch: u64,
+    next_login_epoch: u64,
+    backend_epoch: u64,
     pub toast: Option<(String, Instant)>,
     pub gamepads: Vec<(u8, String)>,
     pub mock: Option<String>,
@@ -225,6 +229,10 @@ impl App {
             show_all_games: false,
             stream: None,
             next_stream_id: 1,
+            login_task: None,
+            login_epoch: 0,
+            next_login_epoch: 1,
+            backend_epoch: 0,
             toast: None,
             gamepads: Vec::new(),
             mock: std::env::var("NIMBUS_MOCK").ok(),
@@ -281,21 +289,25 @@ impl App {
     }
 
     pub fn begin_login(&mut self) {
+        self.cancel_login_task();
+        self.next_login_epoch = self.next_login_epoch.wrapping_add(1);
+        self.login_epoch = self.next_login_epoch;
+        let epoch = self.login_epoch;
         self.screen = Screen::Login(LoginState::Requesting);
         let auth = Auth::new(self.http.clone());
         let tx = self.backend_tx.clone();
         let waker = self.images.waker();
         let path = self.paths.account();
-        self.rt.spawn(async move {
+        self.login_task = Some(self.rt.spawn(async move {
             let code = match auth.start_device_code().await {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = tx.send(Backend::DeviceCode(Err(e.to_string())));
+                    let _ = tx.send(Backend::DeviceCode(epoch, Err(e.to_string())));
                     let _ = waker.try_send(());
                     return;
                 }
             };
-            let _ = tx.send(Backend::DeviceCode(Ok(code.clone())));
+            let _ = tx.send(Backend::DeviceCode(epoch, Ok(code.clone())));
             let _ = waker.try_send(());
             let result = async {
                 let token = auth.device_code_login(&code).await?;
@@ -305,12 +317,29 @@ impl App {
                 Ok::<_, xcloud::Error>(Arc::new(acc))
             }
             .await;
-            let _ = tx.send(Backend::LoggedIn(result.map_err(|e| e.to_string())));
+            let _ = tx.send(Backend::LoggedIn(epoch, result.map_err(|e| e.to_string())));
             let _ = waker.try_send(());
-        });
+        }));
+    }
+
+    fn cancel_login_task(&mut self) {
+        if let Some(t) = self.login_task.take() {
+            t.abort();
+        }
+    }
+
+    pub fn cancel_login(&mut self) {
+        self.cancel_login_task();
+        self.next_login_epoch = self.next_login_epoch.wrapping_add(1);
+        self.login_epoch = self.next_login_epoch;
+        if matches!(self.screen, Screen::Login(_)) {
+            self.screen = Screen::Login(LoginState::Idle);
+        }
     }
 
     pub fn sign_out(&mut self) {
+        self.cancel_login();
+        self.backend_epoch = self.backend_epoch.wrapping_add(1);
         if let Some(acc) = self.account.take() {
             acc.delete_saved();
         }
@@ -324,11 +353,12 @@ impl App {
         self.refresh_consoles();
         self.refresh_cloud();
         if let Some(acc) = self.account.clone() {
+            let epoch = self.backend_epoch;
             self.spawn(async move {
                 match acc.web_xsts().await {
-                    Ok(t) => Backend::Profile(t.gamertag.unwrap_or_default()),
-                    Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(e),
-                    Err(e) => Backend::Profile(format!("(offline: {e})")),
+                    Ok(t) => Backend::Profile(epoch, Ok(t.gamertag.unwrap_or_default())),
+                    Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(epoch, e),
+                    Err(e) => Backend::Profile(epoch, Err(e.to_string())),
                 }
             });
         }
@@ -342,6 +372,7 @@ impl App {
         let http = self.http.clone();
         let settings = self.settings.clone();
         if let Some(base) = self.mock.clone() {
+            let epoch = self.backend_epoch;
             self.spawn(async move {
                 let api = GssvApi::new(
                     http,
@@ -352,6 +383,7 @@ impl App {
                     &settings.locale,
                 );
                 Backend::Consoles(
+                    epoch,
                     api.consoles()
                         .await
                         .map(|c| (base, c))
@@ -363,6 +395,7 @@ impl App {
         let Some(acc) = self.account.clone() else {
             return;
         };
+        let epoch = self.backend_epoch;
         self.spawn(async move {
             let result = async {
                 let token = acc.xhome_token().await?;
@@ -392,8 +425,8 @@ impl App {
             }
             .await;
             match result {
-                Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(e),
-                r => Backend::Consoles(r.map_err(|e| e.to_string())),
+                Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(epoch, e),
+                r => Backend::Consoles(epoch, r.map_err(|e| e.to_string())),
             }
         });
     }
@@ -406,6 +439,7 @@ impl App {
         let http = self.http.clone();
         let settings = self.settings.clone();
         if let Some(base) = self.mock.clone() {
+            let epoch = self.backend_epoch;
             self.spawn(async move {
                 let api = GssvApi::new(
                     http,
@@ -434,13 +468,14 @@ impl App {
                         recent: Vec::new(),
                     })
                 });
-                Backend::Cloud(r.map_err(|e| e.to_string()))
+                Backend::Cloud(epoch, r.map_err(|e| e.to_string()))
             });
             return;
         }
         let Some(acc) = self.account.clone() else {
             return;
         };
+        let epoch = self.backend_epoch;
         self.spawn(async move {
             let result = async {
                 let Some((offering, token)) = acc.xcloud_token().await? else {
@@ -524,8 +559,8 @@ impl App {
             }
             .await;
             match result {
-                Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(e),
-                r => Backend::Cloud(r.map_err(|e: xcloud::Error| e.to_string())),
+                Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(epoch, e),
+                r => Backend::Cloud(epoch, r.map_err(|e: xcloud::Error| e.to_string())),
             }
         });
     }
@@ -536,8 +571,8 @@ impl App {
         }
         let id = self.next_stream_id;
         self.next_stream_id += 1;
-        let (video_tx, video_rx) = unbounded();
-        let (audio_tx, audio_rx) = unbounded();
+        let (video_tx, video_rx) = bounded(4);
+        let (audio_tx, audio_rx) = bounded(64);
         let (events_tx, events_rx) = unbounded();
         let video = VideoPipeline::spawn(video_rx, self.shared.clone(), self.frame_notify.clone());
         let audio = AudioPipeline::spawn(audio_rx, self.settings.audio_buffer_ms);
@@ -856,20 +891,46 @@ impl App {
 
     fn on_backend(&mut self, ctx: &egui::Context, msg: Backend) {
         match msg {
-            Backend::DeviceCode(Ok(code)) => {
+            Backend::DeviceCode(epoch, Ok(code)) => {
+                if epoch != self.login_epoch {
+                    return;
+                }
                 let qr = crate::ui::images::qr_texture(ctx, &code.verification_uri_complete());
                 self.screen = Screen::Login(LoginState::Code { code, qr });
             }
-            Backend::DeviceCode(Err(e)) => self.screen = Screen::Login(LoginState::Error(e)),
-            Backend::LoggedIn(Ok(acc)) => {
+            Backend::DeviceCode(epoch, Err(e)) => {
+                if epoch == self.login_epoch {
+                    self.screen = Screen::Login(LoginState::Error(e));
+                }
+            }
+            Backend::LoggedIn(epoch, Ok(acc)) => {
+                if epoch != self.login_epoch {
+                    return;
+                }
+                self.login_task = None;
+                self.backend_epoch = self.backend_epoch.wrapping_add(1);
                 self.account = Some(acc);
                 self.screen = Screen::Home;
                 self.request_focus_reset = true;
                 self.refresh_all();
             }
-            Backend::LoggedIn(Err(e)) => self.screen = Screen::Login(LoginState::Error(e)),
-            Backend::Profile(tag) => self.gamertag = Some(tag),
-            Backend::Consoles(Ok((base, list))) => {
+            Backend::LoggedIn(epoch, Err(e)) => {
+                if epoch != self.login_epoch {
+                    return;
+                }
+                self.login_task = None;
+                self.screen = Screen::Login(LoginState::Error(e));
+            }
+            Backend::Profile(epoch, Ok(tag)) => {
+                if epoch == self.backend_epoch && !tag.is_empty() {
+                    self.gamertag = Some(tag);
+                }
+            }
+            Backend::Profile(_, Err(e)) => tracing::warn!("profile unavailable: {e}"),
+            Backend::Consoles(epoch, Ok((base, list))) => {
+                if epoch != self.backend_epoch {
+                    return;
+                }
                 if !base.is_empty() {
                     self.home_base = Some(base);
                 }
@@ -888,8 +949,15 @@ impl App {
                 }
                 self.consoles = Load::Loaded(list);
             }
-            Backend::Consoles(Err(e)) => self.consoles = Load::Failed(e),
-            Backend::Cloud(Ok(Some(lib))) => {
+            Backend::Consoles(epoch, Err(e)) => {
+                if epoch == self.backend_epoch {
+                    self.consoles = Load::Failed(e);
+                }
+            }
+            Backend::Cloud(epoch, Ok(Some(lib))) => {
+                if epoch != self.backend_epoch {
+                    return;
+                }
                 for g in &lib.games {
                     if let Some(url) = &g.image {
                         self.images.prefetch(url);
@@ -897,13 +965,22 @@ impl App {
                 }
                 self.cloud = Load::Loaded(lib);
             }
-            Backend::Cloud(Ok(None)) => {
-                self.cloud = Load::Failed(
-                    "Xbox Cloud Gaming isn't available for this account or region.".into(),
-                )
+            Backend::Cloud(epoch, Ok(None)) => {
+                if epoch == self.backend_epoch {
+                    self.cloud = Load::Failed(
+                        "Xbox Cloud Gaming isn't available for this account or region.".into(),
+                    );
+                }
             }
-            Backend::Cloud(Err(e)) => self.cloud = Load::Failed(e),
-            Backend::AuthExpired(e) => {
+            Backend::Cloud(epoch, Err(e)) => {
+                if epoch == self.backend_epoch {
+                    self.cloud = Load::Failed(e);
+                }
+            }
+            Backend::AuthExpired(epoch, e) => {
+                if epoch != self.backend_epoch {
+                    return;
+                }
                 tracing::warn!("auth expired: {e}");
                 self.sign_out();
                 self.toast("Your session expired, please sign in again.");

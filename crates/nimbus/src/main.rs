@@ -11,7 +11,6 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use raw_window_handle::HasDisplayHandle;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -20,7 +19,6 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::gamepad::Gamepads;
-use crate::render::SendDisplayHandle;
 use crate::settings::{Paths, Settings};
 use crate::shared::{AppEvent, MainMsg, MainTx, Shared, UiInput, UiMsg};
 
@@ -102,10 +100,9 @@ impl Shell {
         }
         let window = Arc::new(event_loop.create_window(attrs).context("create window")?);
 
-        let raw_display = window.display_handle()?.as_raw();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
-                Box::new(SendDisplayHandle(raw_display)),
+                Box::new(event_loop.owned_display_handle()),
             ));
         let surface = instance
             .create_surface(window.clone())

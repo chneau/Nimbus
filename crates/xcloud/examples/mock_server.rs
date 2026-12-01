@@ -258,13 +258,12 @@ fn run_session(
                             "control" => {
                                 let v: Value = serde_json::from_slice(&d.data).unwrap_or_default();
                                 tracing::info!(msg = %v, "control");
-                                if v["message"] == "videoKeyframeRequested" {
-                                    if let Some(i) = (0..aus.len())
+                                if v["message"] == "videoKeyframeRequested"
+                                    && let Some(i) = (0..aus.len())
                                         .map(|k| (au_idx + k) % aus.len())
                                         .find(|&k| is_idr(&aus[k]))
-                                    {
-                                        au_idx = i;
-                                    }
+                                {
+                                    au_idx = i;
                                 }
                             }
                             "input" => {

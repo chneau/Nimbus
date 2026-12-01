@@ -9,7 +9,7 @@ use str0m::media::{Direction, Frequency, MediaKind};
 use str0m::{Candidate, Rtc};
 
 use super::rtc::{self, ChannelIds, DriverInit};
-use super::{Command, StreamHandle, StreamSinks};
+use super::{Command, StreamEvent, StreamHandle, StreamSinks};
 use crate::account::Account;
 use crate::api::{GssvApi, IceCandidateJson, SessionInfo, StreamKind};
 use crate::device_info::Resolution;
@@ -94,12 +94,23 @@ impl StreamSession {
     pub async fn stop(mut self) {
         self.handle.send(Command::Shutdown);
         self.keepalive.abort();
-        if let Some(t) = self.thread.take() {
-            let _ = tokio::task::spawn_blocking(move || t.join()).await;
-        }
         if let Err(e) = self.api.stop(&self.info).await {
             tracing::warn!("failed to stop session: {e}");
         }
+        if let Some(t) = self.thread.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || t.join()),
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        self.handle.send(Command::Shutdown);
+        self.keepalive.abort();
     }
 }
 
@@ -135,9 +146,13 @@ pub(crate) fn apply_video_bitrate(sdp: &str, kbps: u32) -> String {
     let mut out = Vec::new();
     let mut in_video = false;
     let mut inserted = false;
+    let mut video_start = None;
     for line in sdp.split("\r\n") {
         if line.starts_with("m=") {
             in_video = line.starts_with("m=video");
+            if in_video {
+                video_start = Some(out.len());
+            }
             out.push(line.to_owned());
             continue;
         }
@@ -149,6 +164,11 @@ pub(crate) fn apply_video_bitrate(sdp: &str, kbps: u32) -> String {
             out.push(format!("b=AS:{kbps}"));
             inserted = true;
         }
+    }
+    if let Some(index) = video_start
+        && !inserted
+    {
+        out.insert(index + 1, format!("b=AS:{kbps}"));
     }
     out.join("\r\n")
 }
@@ -331,6 +351,7 @@ pub async fn start_stream(
     }
 
     let (w, h) = cfg.resolution.dimensions();
+    let events = sinks.events.clone();
     let (handle, thread) = rtc::spawn(DriverInit {
         rtc,
         sockets,
@@ -352,9 +373,11 @@ pub async fn start_stream(
     let keepalive = {
         let api = api.clone();
         let info = info.clone();
+        let events = events.clone();
         tokio::spawn(async move {
+            let mut interval = Duration::from_secs(30);
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(interval).await;
                 match api.keepalive(&info).await {
                     Ok(r) => {
                         if matches!(
@@ -362,7 +385,12 @@ pub async fn start_stream(
                             Some("SessionNotActive" | "SessionNotFound")
                         ) {
                             tracing::info!("session no longer active, stopping keepalive");
+                            let _ =
+                                events.send(StreamEvent::Disconnected("The session ended".into()));
                             break;
+                        }
+                        if let Some(s) = r.alert_after_interval_in_seconds {
+                            interval = Duration::from_secs(s.max(10));
                         }
                     }
                     Err(crate::Error::Http {
@@ -370,6 +398,8 @@ pub async fn start_stream(
                         ..
                     }) => {
                         tracing::warn!("keepalive rejected; session token expired or session gone");
+                        let _ =
+                            events.send(StreamEvent::Disconnected("The session expired".into()));
                         break;
                     }
                     Err(e) => tracing::warn!("keepalive failed: {e}"),

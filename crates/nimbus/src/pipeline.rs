@@ -117,12 +117,10 @@ fn video_thread(
         let now = Instant::now();
         if f.keyframe {
             waiting_for_keyframe = None;
-        } else if !f.contiguous && have_decoded {
-            if waiting_for_keyframe.is_none() {
-                tracing::debug!("frame loss, waiting for keyframe");
-                waiting_for_keyframe = Some(now);
-                request_keyframe(&shared);
-            }
+        } else if !f.contiguous && have_decoded && waiting_for_keyframe.is_none() {
+            tracing::debug!("frame loss, waiting for keyframe");
+            waiting_for_keyframe = Some(now);
+            request_keyframe(&shared);
         }
         if let Some(since) = waiting_for_keyframe {
             if now.duration_since(since) < KEYFRAME_WAIT {

@@ -78,8 +78,12 @@ pub enum ServerInput {
 }
 
 pub fn parse_server_packet(data: &[u8], version: u8) -> Option<ServerInput> {
-    let kind = *data.first()? as u16;
-    let o = if version >= 8 { 2 } else { 1 };
+    let (kind, o) = if version >= 8 {
+        let bytes = data.get(0..2)?;
+        (u16::from_le_bytes([bytes[0], bytes[1]]), 2)
+    } else {
+        (*data.first()? as u16, 1)
+    };
     if kind & report::VIBRATION != 0 {
         let d = data.get(o..o + 11)?;
         return Some(ServerInput::Vibration(Vibration {

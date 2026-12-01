@@ -8,6 +8,7 @@ use xcloud::device_info::Resolution;
 use xcloud::stream::CodecPreference;
 
 use super::app::{App, Load, LoginState, Screen, StreamTarget, Tab};
+use super::images::Images;
 use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM};
 use crate::settings::PresentPref;
 use crate::shared::MainMsg;
@@ -161,7 +162,7 @@ fn login(app: &mut App, ui: &mut Ui) {
         app.request_focus_reset = true;
     }
     if action_cancel {
-        app.screen = Screen::Login(LoginState::Idle);
+        app.cancel_login();
         app.request_focus_reset = true;
     }
 }
@@ -354,7 +355,7 @@ fn consoles(app: &mut App, ui: &mut Ui) {
 }
 
 fn game_tile(
-    app: &mut App,
+    images: &mut Images,
     ui: &mut Ui,
     game: &super::app::CloudGame,
     focus: bool,
@@ -373,7 +374,7 @@ fn game_tile(
     let focused = resp.has_focus() || resp.hovered();
     let img_rect = egui::Rect::from_min_size(rect.min, vec2(size.x, size.x));
     let p = ui.painter();
-    let tex = game.image.as_deref().and_then(|u| app.images.get(u));
+    let tex = game.image.as_deref().and_then(|u| images.get(u));
     match tex {
         Some(id) => {
             let mut mesh_rect = img_rect;
@@ -470,19 +471,17 @@ fn cloud(app: &mut App, ui: &mut Ui) {
     let region = lib.region.clone();
     let query = app.search.to_lowercase();
     let show_all = app.show_all_games;
-    let games: Vec<_> = lib
+    let games: Vec<&super::app::CloudGame> = lib
         .games
         .iter()
         .filter(|g| show_all || g.playable)
         .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query))
-        .cloned()
         .collect();
-    let recent: Vec<_> = if query.is_empty() {
+    let recent: Vec<&super::app::CloudGame> = if query.is_empty() {
         lib.recent
             .iter()
             .filter_map(|id| lib.games.iter().find(|g| &g.title_id == id))
             .take(10)
-            .cloned()
             .collect()
     } else {
         Vec::new()
@@ -514,8 +513,8 @@ fn cloud(app: &mut App, ui: &mut Ui) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
                     for g in &recent {
-                        if game_tile(app, ui, g, std::mem::take(&mut first)).clicked() {
-                            start = Some(g.clone());
+                        if game_tile(&mut app.images, ui, g, std::mem::take(&mut first)).clicked() {
+                            start = Some((*g).clone());
                         }
                     }
                 });
@@ -526,8 +525,8 @@ fn cloud(app: &mut App, ui: &mut Ui) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
                 for g in &games {
-                    if game_tile(app, ui, g, std::mem::take(&mut first)).clicked() {
-                        start = Some(g.clone());
+                    if game_tile(&mut app.images, ui, g, std::mem::take(&mut first)).clicked() {
+                        start = Some((*g).clone());
                     }
                 }
             });

@@ -30,7 +30,6 @@ egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", default-features = false, features = ["macos-window-resize-jitter-fix"] }
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
-raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 qrcode = { version = "0.14", default-features = false }
 webbrowser = "1"

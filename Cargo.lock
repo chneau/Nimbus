@@ -2108,7 +2108,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "pollster",
  "qrcode",
- "raw-window-handle",
  "reqwest",
  "serde",
  "serde_json",
