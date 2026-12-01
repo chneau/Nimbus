@@ -189,10 +189,6 @@ fn video_thread(
                     s.width = frame.width;
                     s.height = frame.height;
                 }
-                if !rx.is_empty() {
-                    stats.lock().skipped_frames += 1;
-                    continue;
-                }
                 let replaced = mailbox.put(DecodedPicture {
                     frame,
                     rtp_timestamp: f.rtp_timestamp,

@@ -26,6 +26,14 @@ const WAKER_TOKEN: Token = Token(usize::MAX);
 const GAMEPAD_HEARTBEAT: Duration = Duration::from_millis(16);
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(250);
 const VIDEO_KEYFRAME_WAIT: Duration = Duration::from_millis(700);
+const PLAYOUT_MAX: Duration = Duration::from_millis(150);
+const PLAYOUT_STEP: Duration = Duration::from_millis(20);
+const PLAYOUT_DECAY: Duration = Duration::from_millis(5);
+const PLAYOUT_ADJUST_INTERVAL: Duration = Duration::from_millis(500);
+const PLAYOUT_DECAY_INTERVAL: Duration = Duration::from_secs(2);
+const PLAYOUT_MAX_FRAMES: usize = 30;
+const RTP_HZ: f32 = 90_000.0;
+const RTP_MAX_GAP: i32 = 270_000;
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_GAMEPADS: usize = 4;
 const ICE_DISCONNECT_GRACE: Duration = Duration::from_secs(10);
@@ -184,6 +192,187 @@ pub(crate) struct DriverInit {
     pub sinks: StreamSinks,
     pub video_size: (u32, u32),
     pub input_version: u8,
+    pub playout_ms: u32,
+}
+
+struct QueuedVideo {
+    frame: EncodedVideoFrame,
+    due: Instant,
+}
+
+struct PlayoutBuffer {
+    queue: VecDeque<QueuedVideo>,
+    target: Duration,
+    floor: Duration,
+    max: Duration,
+    enabled: bool,
+    base_ts: Option<u32>,
+    base_at: Instant,
+    last_ts: Option<u32>,
+    last_arrival: Option<Instant>,
+    jitter_ms: f32,
+    last_adjust: Instant,
+    last_decay: Instant,
+    keyframe_needed: bool,
+}
+
+impl PlayoutBuffer {
+    fn new(playout_ms: u32) -> Self {
+        let target = Duration::from_millis(playout_ms as u64);
+        let max = PLAYOUT_MAX.max(target);
+        Self {
+            queue: VecDeque::new(),
+            target,
+            floor: target,
+            max,
+            enabled: !target.is_zero(),
+            base_ts: None,
+            base_at: Instant::now(),
+            last_ts: None,
+            last_arrival: None,
+            jitter_ms: 0.0,
+            last_adjust: Instant::now(),
+            last_decay: Instant::now(),
+            keyframe_needed: false,
+        }
+    }
+
+    fn buffer_ms(&self) -> f32 {
+        if self.enabled {
+            self.target.as_secs_f32() * 1000.0
+        } else {
+            0.0
+        }
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.queue.front().map(|q| q.due)
+    }
+
+    fn pop_due(&mut self, now: Instant) -> Option<QueuedVideo> {
+        if self.queue.front().is_some_and(|q| q.due <= now) {
+            self.queue.pop_front()
+        } else {
+            None
+        }
+    }
+
+    fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    fn take_keyframe_needed(&mut self) -> bool {
+        std::mem::take(&mut self.keyframe_needed)
+    }
+
+    fn raise(&mut self, now: Instant) {
+        if now.duration_since(self.last_adjust) < PLAYOUT_ADJUST_INTERVAL {
+            return;
+        }
+        let next = (self.target + PLAYOUT_STEP).min(self.max);
+        if next > self.target {
+            self.target = next;
+            self.last_adjust = now;
+            tracing::debug!(
+                buffer_ms = self.buffer_ms(),
+                jitter_ms = self.jitter_ms,
+                "playout delay increased"
+            );
+        }
+    }
+
+    fn decay(&mut self, now: Instant) {
+        if self.jitter_ms > 10.0 || now.duration_since(self.last_decay) < PLAYOUT_DECAY_INTERVAL {
+            return;
+        }
+        if let Some(next) = self
+            .target
+            .checked_sub(PLAYOUT_DECAY)
+            .map(|d| d.max(self.floor))
+            && next < self.target
+        {
+            self.target = next;
+            self.last_decay = now;
+            tracing::debug!(
+                buffer_ms = self.buffer_ms(),
+                jitter_ms = self.jitter_ms,
+                "playout delay decreased"
+            );
+        }
+    }
+
+    fn push(&mut self, frame: EncodedVideoFrame, now: Instant, loss: bool) {
+        if !self.enabled {
+            self.queue.push_back(QueuedVideo { frame, due: now });
+            while self.queue.len() > PLAYOUT_MAX_FRAMES {
+                self.queue.pop_front();
+                self.keyframe_needed = true;
+            }
+            return;
+        }
+
+        let gap = self
+            .last_arrival
+            .map(|t| now.duration_since(t))
+            .unwrap_or_default();
+        let rtp_delta = self
+            .last_ts
+            .map(|t| frame.rtp_timestamp.wrapping_sub(t) as i32);
+        if let (Some(delta), Some(_)) = (rtp_delta, self.last_arrival)
+            && delta > 0
+            && delta < (RTP_HZ as i32 * 5)
+        {
+            let expected_ms = delta as f32 * 1000.0 / RTP_HZ;
+            let actual_ms = gap.as_secs_f32() * 1000.0;
+            let sample = (actual_ms - expected_ms).abs();
+            self.jitter_ms = if self.jitter_ms == 0.0 {
+                sample
+            } else {
+                self.jitter_ms * 0.9 + sample * 0.1
+            };
+        }
+        if loss || self.jitter_ms > self.buffer_ms() * 0.5 {
+            self.raise(now);
+        }
+        self.decay(now);
+
+        let reset = self.base_ts.is_none()
+            || gap > Duration::from_millis(500)
+            || rtp_delta.is_some_and(|d| !(-90_000..=RTP_MAX_GAP).contains(&d))
+            || self.base_ts.is_some_and(|base| {
+                let d = frame.rtp_timestamp.wrapping_sub(base) as i32;
+                !(-90_000..=RTP_MAX_GAP).contains(&d)
+            });
+        if reset {
+            self.base_ts = Some(frame.rtp_timestamp);
+            self.base_at = now;
+        }
+        self.last_ts = Some(frame.rtp_timestamp);
+        self.last_arrival = Some(now);
+
+        let base = self.base_ts.unwrap_or(frame.rtp_timestamp);
+        let offset = frame.rtp_timestamp.wrapping_sub(base) as i32;
+        let due = if offset >= 0 {
+            self.base_at + self.target + Duration::from_secs_f32(offset as f32 / RTP_HZ)
+        } else {
+            (self.base_at + self.target)
+                .checked_sub(Duration::from_secs_f32(-offset as f32 / RTP_HZ))
+                .unwrap_or(now)
+        }
+        .max(now);
+
+        while self.queue.len() >= PLAYOUT_MAX_FRAMES {
+            if self.queue.pop_front().is_some() {
+                self.keyframe_needed = true;
+            }
+        }
+        let pos = self
+            .queue
+            .iter()
+            .position(|q| q.due > due)
+            .unwrap_or(self.queue.len());
+        self.queue.insert(pos, QueuedVideo { frame, due });
+    }
 }
 
 struct Driver {
@@ -206,6 +395,7 @@ struct Driver {
     connected_at: Option<Instant>,
     last_video: Instant,
     video_waiting_keyframe: Option<Instant>,
+    playout: PlayoutBuffer,
 
     encoder: InputEncoder,
     pads: [Option<GamepadState>; MAX_GAMEPADS],
@@ -254,6 +444,7 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         connected_at: None,
         last_video: epoch,
         video_waiting_keyframe: None,
+        playout: PlayoutBuffer::new(init.playout_ms),
         encoder: InputEncoder::with_version(init.input_version),
         pads: [None; MAX_GAMEPADS],
         pads_dirty: false,
@@ -331,7 +522,11 @@ impl Driver {
         let mut next_timeout = self.drain()?;
         while !self.shutdown {
             let now = Instant::now();
+            self.flush_video(now);
             let mut deadline = next_timeout;
+            if let Some(t) = self.playout.next_due() {
+                deadline = deadline.min(t);
+            }
             if self.handshake_done {
                 deadline = deadline.min(self.last_gamepad_send + GAMEPAD_HEARTBEAT);
                 deadline = deadline.min(self.last_video + MEDIA_TIMEOUT);
@@ -367,6 +562,7 @@ impl Driver {
             }
 
             let now = Instant::now();
+            self.flush_video(now);
             if self
                 .ice_down_since
                 .is_some_and(|t| now.duration_since(t) >= ICE_DISCONNECT_GRACE)
@@ -393,6 +589,7 @@ impl Driver {
             }
             if now >= self.last_stats_emit + STATS_INTERVAL {
                 self.last_stats_emit = now;
+                self.stats.buffer_ms = self.playout.buffer_ms();
                 let _ = self
                     .sinks
                     .events
@@ -593,6 +790,39 @@ impl Driver {
         }
     }
 
+    fn flush_video(&mut self, now: Instant) {
+        if self.playout.take_keyframe_needed() {
+            tracing::warn!("playout overflow; requesting keyframe");
+            self.video_waiting_keyframe = Some(now);
+            self.request_keyframe(true);
+        }
+        while let Some(queued) = self.playout.pop_due(now) {
+            let frame = queued.frame;
+            if self.video_waiting_keyframe.is_some() && !frame.keyframe {
+                continue;
+            }
+            if frame.keyframe {
+                self.video_waiting_keyframe = None;
+            }
+            match self.sinks.video.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    if self.video_waiting_keyframe.is_none() {
+                        self.video_waiting_keyframe = Some(now);
+                        tracing::warn!("video queue full; waiting for keyframe");
+                        self.request_keyframe(true);
+                    }
+                    self.playout.clear();
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.fail("The video pipeline stopped");
+                    break;
+                }
+            }
+        }
+    }
+
     fn drain(&mut self) -> Result<Instant> {
         loop {
             match self.rtc.poll_output()? {
@@ -754,24 +984,15 @@ impl Driver {
                 self.stats.packets_lost_total += 1;
                 self.request_keyframe(false);
             }
+            let contiguous = d.contiguous;
             let frame = EncodedVideoFrame {
                 data: d.data,
                 rtp_timestamp,
                 arrival: d.network_time,
                 keyframe,
-                contiguous: d.contiguous,
+                contiguous,
             };
-            match self.sinks.video.try_send(frame) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    if self.video_waiting_keyframe.is_none() {
-                        self.video_waiting_keyframe = Some(now);
-                        tracing::warn!("video queue full; waiting for keyframe");
-                        self.request_keyframe(true);
-                    }
-                }
-                Err(TrySendError::Disconnected(_)) => self.fail("The video pipeline stopped"),
-            }
+            self.playout.push(frame, now, !contiguous);
         } else if d.mid == self.audio_mid {
             let packet = EncodedAudioPacket {
                 data: d.data,

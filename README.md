@@ -21,20 +21,20 @@ controller events (gilrs, own thread) ─► input packets (sent immediately, no
 |---|---|---|
 | Resolution / bitrate | 720p or 1080p (`windows` device profile) | **1080p high-bitrate profile by default** (`tizen` device profile, the trick Better xCloud uses) |
 | H.264 profile | Main preferred via `setCodecPreferences` | Main preferred too, plus an optional High-profile offer |
-| Jitter buffer | Chromium's adaptive playout delay buffer | **none**: a frame goes to the decoder the moment it is complete; losses are repaired with NACK/RTX (TWCC feedback keeps the server's bitrate ramping, as in a browser) |
-| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**. One frame in → one frame out, no reorder buffering |
-| Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
+| Jitter buffer | Chromium's adaptive playout delay buffer | **adaptive 40–150 ms reorder/playout buffer** (default 50 ms) paced from RTP timestamps; `NIMBUS_PLAYOUT_MS` tunes or disables it |
+| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**. One frame in → one frame out after playout ordering |
+| Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, paced playout deadlines, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
 | Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and each change is written to the data channel immediately (+16 ms heartbeat), so ~8 ms less input delay on average |
 | Packet loss | frozen until a keyframe arrives | same freeze-until-keyframe behaviour (PLI + control message), but resumes after 700 ms if the encoder uses intra refresh instead |
 | Image | bilinear scaling | optional contrast-adaptive sharpening (CAS-style) on luma |
 | Remote play connectivity | host candidates + Teredo | host + Teredo + console direct IPs + **STUN server-reflexive** candidates |
 | macOS | — | Game Mode enabled in the app bundle (higher priority, doubled Bluetooth controller polling) |
 
-Measured against the local mock stream (Apple M1, 1080p60 at 14 Mb/s, release
-build): about 2 ms VideoToolbox decode with zero-copy rendering,
-15–30 ms from the first packet of a frame to on-screen depending on vsync
-phase, and a steady 60 fps with no dropped frames after startup. The stats
-overlay (F1) shows the live breakdown (network/queue + decode + render).
+Measured against the local mock stream (1080p60 at 14 Mb/s, release build):
+about 2 ms decode, a 50 ms playout buffer by default, and a steady 60 fps
+with no dropped frames after startup; end-to-end latency is about 50–65 ms
+depending on vsync phase. The stats overlay (F1) shows the live breakdown
+(playout buffer + network/queue + decode + render).
 
 ## Features
 
@@ -140,6 +140,8 @@ Debug environment variables:
 | `NIMBUS_MUTE=1` | never open an audio device (implied by `NIMBUS_SCREENSHOT`, so screenshots are silent) |
 | `NIMBUS_HOME=<dir>` | config/cache directory (default: platform config dir) |
 | `NIMBUS_TAB=cloud\|settings` | start on another tab |
+| `NIMBUS_MOCK_BURST=<n>` | send mock video in bursts of n frames (default 1) |
+| `NIMBUS_PLAYOUT_MS=<ms>` | target playout buffer, 0 disables it (default 50) |
 | `RUST_LOG=info,nimbus=debug,xcloud=debug` | verbose stream, keyframe and protocol logging |
 
 ## Settings

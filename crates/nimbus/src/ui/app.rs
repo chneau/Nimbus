@@ -587,6 +587,11 @@ impl App {
             max_video_kbps: (self.settings.max_bitrate_mbps > 0)
                 .then_some(self.settings.max_bitrate_mbps * 1000),
             locale: self.settings.locale.clone(),
+            playout_ms: std::env::var("NIMBUS_PLAYOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(50)
+                .min(500),
         };
         let created: Arc<Mutex<Option<(GssvApi, SessionInfo)>>> = Arc::default();
 
@@ -793,6 +798,13 @@ impl App {
         let Some(s) = self.stream.as_mut() else {
             return;
         };
+        let interval_ms = s
+            .present_times
+            .back()
+            .map(|t| presented.duration_since(*t).as_secs_f32() * 1000.0);
+        if let Some(interval_ms) = interval_ms {
+            tracing::trace!(interval_ms, "frame presented");
+        }
         if s.first_frame.is_none() {
             s.first_frame = Some(presented);
             let _ = self.main_tx.send(MainMsg::ShowCursor(false));
@@ -1082,6 +1094,7 @@ impl App {
                             net_ms = format!("{:.1}", s.queue_ms),
                             decode_ms = format!("{:.1}", s.decode.decode_ms_avg),
                             render_ms = format!("{:.1}", s.render_ms),
+                            buffer_ms = format!("{:.0}", s.net.buffer_ms),
                             mbps = format!("{:.1}", s.net.video_kbps / 1000.0),
                             decoded = s.decode.decoded_frames,
                             skipped = s.decode.skipped_frames,

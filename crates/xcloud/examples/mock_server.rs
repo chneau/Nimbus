@@ -135,6 +135,11 @@ fn run_session(
         .into_iter()
         .find(|ip| ip.is_ipv4())
         .ok_or("no local IPv4")?;
+    let video_burst: usize = std::env::var("NIMBUS_MOCK_BURST")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
     let socket = UdpSocket::bind(SocketAddr::new(ip, 0))?;
     let local = socket.local_addr()?;
     socket.set_read_timeout(Some(Duration::from_millis(2)))?;
@@ -336,17 +341,21 @@ fn run_session(
             if let Some(mid) = video_mid
                 && now >= next_video
             {
-                next_video += Duration::from_micros(16_667);
                 if let Some(w) = rtc.writer(mid) {
                     let pt = w
                         .payload_params()
                         .find(|p| p.spec().codec == Codec::H264)
                         .map(|p| p.pt());
                     if let Some(pt) = pt {
-                        let t = MediaTime::new(frame_no * 1500, Frequency::NINETY_KHZ);
-                        w.write(pt, now, t, aus[au_idx].clone())?;
-                        frame_no += 1;
-                        au_idx = (au_idx + 1) % aus.len();
+                        for _ in 0..video_burst {
+                            next_video += Duration::from_micros(16_667);
+                            let t = MediaTime::new(frame_no * 1500, Frequency::NINETY_KHZ);
+                            if let Some(w) = rtc.writer(mid) {
+                                w.write(pt, now, t, aus[au_idx].clone())?;
+                            }
+                            frame_no += 1;
+                            au_idx = (au_idx + 1) % aus.len();
+                        }
                     }
                 }
                 continue;

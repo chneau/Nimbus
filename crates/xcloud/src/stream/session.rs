@@ -54,6 +54,7 @@ pub struct StreamConfig {
     pub codec: CodecPreference,
     pub max_video_kbps: Option<u32>,
     pub locale: String,
+    pub playout_ms: u32,
 }
 
 impl Default for StreamConfig {
@@ -63,6 +64,7 @@ impl Default for StreamConfig {
             codec: CodecPreference::default(),
             max_video_kbps: None,
             locale: "en-US".into(),
+            playout_ms: 50,
         }
     }
 }
@@ -368,6 +370,7 @@ pub async fn start_stream(
         sinks,
         video_size: (w, h),
         input_version,
+        playout_ms: cfg.playout_ms,
     })?;
 
     let keepalive = {

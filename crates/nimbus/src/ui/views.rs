@@ -966,6 +966,7 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
             "loss    {:.2}%   nack {}   pli {}",
             n.loss_percent, n.nacks_total, n.plis_total
         ),
+        format!("buffer  {:.0} ms", n.buffer_ms),
         format!(
             "frames  {} decoded · {} skipped · {} hidden",
             d.decoded_frames, d.skipped_frames, d.dropped_for_keyframe

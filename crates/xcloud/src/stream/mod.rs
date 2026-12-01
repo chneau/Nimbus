@@ -37,6 +37,7 @@ pub struct NetworkStats {
     pub nacks_total: u64,
     pub plis_total: u64,
     pub jitter_ms: f32,
+    pub buffer_ms: f32,
     pub candidate: Option<String>,
 }
 
