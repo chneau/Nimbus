@@ -18,6 +18,7 @@ pub struct EncodedVideoFrame {
     pub arrival: Instant,
     pub keyframe: bool,
     pub contiguous: bool,
+    pub needs_keyframe: bool,
 }
 
 #[derive(Clone)]

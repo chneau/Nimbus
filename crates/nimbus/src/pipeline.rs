@@ -14,8 +14,7 @@ use crate::shared::Shared;
 
 pub use crate::audio_out::AudioStatsSnapshot;
 
-const KEYFRAME_WAIT: Duration = Duration::from_millis(700);
-const KEYFRAME_RETRY: Duration = Duration::from_millis(250);
+const KEYFRAME_RETRY: Duration = Duration::from_millis(1000);
 const STALL_RESET: Duration = Duration::from_secs(3);
 const TARGET_TOLERANCE: Duration = Duration::from_millis(2);
 
@@ -144,7 +143,7 @@ fn video_thread(
     };
     stats.lock().backend = dec.backend();
     let mut have_decoded = false;
-    let mut waiting_for_keyframe: Option<Instant> = None;
+    let mut waiting_for_keyframe = true;
     let mut last_keyframe_request: Option<Instant> = None;
     let mut last_output = Instant::now();
     let mut last_reset: Option<Instant> = None;
@@ -172,33 +171,27 @@ fn video_thread(
                     last_output = now;
                     last_reset = Some(now);
                     request_keyframe(&shared, &mut last_keyframe_request, now);
-                    waiting_for_keyframe = Some(now);
+                    waiting_for_keyframe = true;
                 }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let now = Instant::now();
+        if f.needs_keyframe && !f.keyframe {
+            waiting_for_keyframe = true;
+        }
         if f.keyframe {
-            if waiting_for_keyframe.take().is_some() {
+            if waiting_for_keyframe {
                 tracing::info!("video keyframe received; resuming");
             }
-        } else if !f.contiguous && have_decoded && waiting_for_keyframe.is_none() {
-            tracing::debug!("frame loss, waiting for keyframe");
-            waiting_for_keyframe = Some(now);
-            request_keyframe(&shared, &mut last_keyframe_request, now);
+            waiting_for_keyframe = false;
+            last_keyframe_request = None;
         }
-        if let Some(since) = waiting_for_keyframe {
-            if now.duration_since(since) < KEYFRAME_WAIT {
-                request_keyframe(&shared, &mut last_keyframe_request, now);
-                stats.lock().dropped_for_keyframe += 1;
-                continue;
-            }
-            tracing::warn!(
-                wait_ms = now.duration_since(since).as_millis(),
-                "no keyframe; resuming decode"
-            );
-            waiting_for_keyframe = None;
+        if waiting_for_keyframe {
+            request_keyframe(&shared, &mut last_keyframe_request, now);
+            stats.lock().dropped_for_keyframe += 1;
+            continue;
         }
 
         let decode_start = Instant::now();
@@ -305,7 +298,7 @@ fn video_thread(
                 }
                 tracing::warn!("decode error: {e}");
                 request_keyframe(&shared, &mut last_keyframe_request, now);
-                waiting_for_keyframe = Some(now);
+                waiting_for_keyframe = true;
                 stats.lock().backend = dec.backend();
             }
         }
