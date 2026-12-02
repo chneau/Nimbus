@@ -170,6 +170,7 @@ Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and sessio
 | Market language | locale used for the catalog/API |
 | Start fullscreen | launch the window fullscreen |
 | Zero-copy DMA-BUF | next-stream toggle for VA-API → Vulkan import; CPU transfer otherwise |
+| Check for updates on start | optional GitHub release check; never installs automatically |
 | Reset settings | restore defaults (does not sign out) |
 | Stick deadzone | applies live |
 | Audio buffer | 20/40/60/100 ms jitter target, applies next stream; output callback requests 5 ms, 48 kHz Opus with resampling when the device differs |
@@ -231,6 +232,7 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
   startup task and session. Auth expiry stops the stream, preserves the loaded
   library/tab, and resumes the same target after sign-in.
 * Settings are written atomically; a crash during save leaves the previous settings intact. A UI-thread panic stops the app with a log path and an error dialog where the desktop provides one.
+* Settings → About & updates shows the build tag and commit. Manual checks read GitHub releases for `v0.1.0-deck.N`, verify `SHA256SUMS`, and only replace `~/Applications/nimbus` after explicit confirmation; the running stream is never restarted. Arriving builds take effect at the next launch. Release notes open in the browser.
 * Not implemented yet: voice chat (microphone), touch controls, native
   mouse & keyboard input for xCloud titles, multiple accounts.
 * No rumble: the controller library (gilrs) can't drive it on macOS.

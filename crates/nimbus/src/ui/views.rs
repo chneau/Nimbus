@@ -12,6 +12,7 @@ use super::images::Images;
 use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM};
 use crate::settings::{PresentPref, Preset};
 use crate::shared::MainMsg;
+use crate::update::{self, UpdateState};
 
 pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
     let focus_moved = !app.pending_focus_moves.is_empty();
@@ -665,6 +666,11 @@ fn settings(app: &mut App, ui: &mut Ui) {
     let mut sign_out = false;
     let mut reset_settings = false;
     let mut export_diagnostics = false;
+    let mut check_updates = false;
+    let mut prepare_update = false;
+    let mut install_update = false;
+    let mut cancel_update = false;
+    let mut open_release = None;
     let focus_reset = app.request_focus_reset;
     let scroll = app.ui_scroll;
     egui::ScrollArea::vertical()
@@ -873,13 +879,123 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 }
             }
             ui.add_space(14.0);
+            section_title(ui, "About & updates");
             ui.label(
                 RichText::new(format!(
-                    "Nimbus {} · GPU: {}",
-                    env!("CARGO_PKG_VERSION"),
-                    app.renderer_info
+                    "Nimbus {} · build {} · commit {}",
+                    update::VERSION,
+                    update::BUILD_TAG,
+                    update::BUILD_COMMIT
                 ))
                 .color(TEXT_DIM),
+            );
+            ui.label(
+                RichText::new(format!("GPU: {}", app.renderer_info)).color(TEXT_DIM),
+            );
+            ui.label(
+                RichText::new("Deck builds are checked against GitHub releases. Downloads are SHA-256 verified before replacing ~/Applications/nimbus.")
+                    .color(TEXT_DIM),
+            );
+            match &app.update {
+                UpdateState::Idle => {
+                    if ui.button("Check for updates").clicked() {
+                        check_updates = true;
+                    }
+                }
+                UpdateState::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking GitHub releases…");
+                    });
+                }
+                UpdateState::UpToDate => {
+                    ui.label("Nimbus is up to date with the latest Deck release.");
+                    if ui.button("Check again").clicked() {
+                        check_updates = true;
+                    }
+                }
+                UpdateState::Available(release) => {
+                    ui.label(
+                        RichText::new(format!("Update {} is available.", release.tag))
+                            .size(18.0)
+                            .strong()
+                            .color(ACCENT_BRIGHT),
+                    );
+                    ui.label(RichText::new(&release.name).color(TEXT_DIM));
+                    if release.size > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Download: {:.1} MB",
+                                release.size as f64 / (1024.0 * 1024.0)
+                            ))
+                            .color(TEXT_DIM),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("View release notes").clicked() {
+                            open_release = Some(release.notes_url.clone());
+                        }
+                        if cfg!(target_os = "linux") {
+                            if ui.button("Download & install").clicked() {
+                                prepare_update = true;
+                            }
+                        } else {
+                            ui.label(RichText::new("Deck installs run on Linux/Steam Deck only.").color(TEXT_DIM));
+                        }
+                        if ui.button("Check again").clicked() {
+                            check_updates = true;
+                        }
+                    });
+                }
+                UpdateState::Confirm(release) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Install {} over ~/Applications/nimbus?",
+                            release.tag
+                        ))
+                        .color(ACCENT_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new("The running stream is never interrupted. Quit Nimbus and launch the new binary after installation.")
+                            .color(TEXT_DIM),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Confirm install").clicked() {
+                            install_update = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_update = true;
+                        }
+                        if ui.button("Release notes").clicked() {
+                            open_release = Some(release.notes_url.clone());
+                        }
+                    });
+                }
+                UpdateState::Installing => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Downloading, verifying and installing…");
+                    });
+                }
+                UpdateState::Installed(path) => {
+                    ui.label(
+                        RichText::new(format!("Installed at {}.", path.display()))
+                            .color(ACCENT_BRIGHT),
+                    );
+                    ui.label("Quit Nimbus and launch it again to use the new build.");
+                }
+                UpdateState::Failed(error) => {
+                    ui.label(RichText::new(error).color(Color32::from_rgb(255, 120, 120)));
+                    if ui.button("Check again").clicked() {
+                        check_updates = true;
+                    }
+                }
+            }
+            changed |= choice(
+                ui,
+                "Check for updates on start",
+                &mut app.settings.check_updates_on_start,
+                &[(true, "On"), (false, "Off")],
             );
             ui.label(
                 RichText::new(
@@ -888,6 +1004,21 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 .color(TEXT_DIM),
             );
         });
+    if let Some(url) = open_release {
+        let _ = webbrowser::open(&url);
+    }
+    if prepare_update {
+        app.prepare_update();
+    }
+    if cancel_update {
+        app.cancel_update();
+    }
+    if install_update {
+        app.install_update();
+    }
+    if check_updates {
+        app.check_updates();
+    }
     if export_diagnostics {
         app.export_diagnostics();
     }

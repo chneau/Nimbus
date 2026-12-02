@@ -16,6 +16,8 @@ else
   done
 fi
 COMMIT=$(git rev-parse HEAD)
+export NIMBUS_RELEASE_TAG="$TAG"
+export NIMBUS_RELEASE_COMMIT="$COMMIT"
 
 if gh release view "$TAG" >/dev/null 2>&1; then
   echo "Release $TAG already exists: use a new tag." >&2

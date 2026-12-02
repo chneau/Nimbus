@@ -62,6 +62,7 @@ pub struct Settings {
     pub zero_copy: bool,
     pub locale: String,
     pub xcloud_region: Option<String>,
+    pub check_updates_on_start: bool,
 }
 
 impl Default for Settings {
@@ -84,6 +85,7 @@ impl Default for Settings {
             zero_copy: true,
             locale: "en-US".into(),
             xcloud_region: None,
+            check_updates_on_start: false,
         }
     }
 }

@@ -6,6 +6,7 @@ mod render;
 mod settings;
 mod shared;
 mod ui;
+mod update;
 
 use std::sync::Arc;
 use std::thread::JoinHandle;

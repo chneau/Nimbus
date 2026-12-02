@@ -21,6 +21,7 @@ use crate::pipeline::{
 use crate::settings::{Paths, Settings};
 use crate::shared::{MainMsg, MainTx, NavAction, Shared};
 use crate::ui::images::Images;
+use crate::update::{self, Release, UpdateState};
 
 pub enum Load<T> {
     NotLoaded,
@@ -110,6 +111,8 @@ pub enum Backend {
     StreamStarted(u64, Result<StreamSession, StreamFailure>),
     AuthExpired(u64),
     Diagnostics(Result<PathBuf, String>),
+    UpdateChecked(Result<Option<Release>, String>),
+    UpdateInstalled(Result<PathBuf, String>),
 }
 
 #[derive(Clone)]
@@ -265,6 +268,7 @@ pub struct App {
     pub gamepads: Vec<(u8, String)>,
     pub mock: Option<String>,
     pub show_stats: bool,
+    pub update: UpdateState,
     pub quit: bool,
     pub renderer_info: String,
     pub request_focus_reset: bool,
@@ -336,6 +340,7 @@ impl App {
             gamepads: Vec::new(),
             mock: std::env::var("NIMBUS_MOCK").ok(),
             show_stats,
+            update: UpdateState::Idle,
             quit: false,
             renderer_info: String::new(),
             request_focus_reset: true,
@@ -350,6 +355,9 @@ impl App {
             _ => Tab::Consoles,
         };
         app.startup();
+        if app.settings.check_updates_on_start {
+            app.check_updates();
+        }
         app
     }
 
@@ -1227,6 +1235,60 @@ impl App {
         }
     }
 
+    pub fn check_updates(&mut self) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Installing) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        let http = self.http.clone();
+        let tx = self.backend_tx.clone();
+        let wake = self.images.waker();
+        self.rt.spawn(async move {
+            let result = update::check(&http).await;
+            if tx.send(Backend::UpdateChecked(result)).is_err() {
+                tracing::warn!("update check result dropped");
+            }
+            if wake.try_send(()).is_err() {
+                tracing::warn!("update check wake dropped");
+            }
+        });
+    }
+
+    pub fn prepare_update(&mut self) {
+        if let UpdateState::Available(release) = &self.update {
+            self.update = UpdateState::Confirm(release.clone());
+        }
+    }
+
+    pub fn cancel_update(&mut self) {
+        if let UpdateState::Confirm(release) = &self.update {
+            self.update = UpdateState::Available(release.clone());
+        }
+    }
+
+    pub fn install_update(&mut self) {
+        if self.stream.is_some() {
+            self.toast("Finish the current stream before installing an update.");
+            return;
+        }
+        let UpdateState::Confirm(release) = self.update.clone() else {
+            return;
+        };
+        self.update = UpdateState::Installing;
+        let cache = self.paths.cache_dir.clone();
+        let tx = self.backend_tx.clone();
+        let wake = self.images.waker();
+        self.rt.spawn(async move {
+            let result = update::install(&release, &cache).await;
+            if tx.send(Backend::UpdateInstalled(result)).is_err() {
+                tracing::warn!("update install result dropped");
+            }
+            if wake.try_send(()).is_err() {
+                tracing::warn!("update install wake dropped");
+            }
+        });
+    }
+
     pub fn export_diagnostics(&mut self) {
         let paths = self.paths.clone();
         let settings = self.settings.clone();
@@ -1387,6 +1449,19 @@ impl App {
                     self.toast(format!("Could not export diagnostics: {e}"));
                 }
             },
+            Backend::UpdateChecked(result) => {
+                self.update = match result {
+                    Ok(Some(release)) => UpdateState::Available(release),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(e) => UpdateState::Failed(e),
+                };
+            }
+            Backend::UpdateInstalled(result) => {
+                self.update = match result {
+                    Ok(path) => UpdateState::Installed(path),
+                    Err(e) => UpdateState::Failed(e),
+                };
+            }
             Backend::AuthExpired(epoch) => {
                 if epoch != self.backend_epoch {
                     return;

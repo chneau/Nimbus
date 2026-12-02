@@ -10,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::settings::{Paths, Settings};
+use crate::update::{BUILD_COMMIT, BUILD_TAG, VERSION};
 
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BUNDLE_LOG: usize = 2 * 1024 * 1024;
@@ -146,8 +147,7 @@ pub fn install_panic_hook(paths: &Paths) {
 pub fn report_fatal(error: &str, paths: &Paths) {
     let dir = paths.logs();
     let report = format!(
-        "Nimbus fatal error\nversion: {}\nplatform: {} {}\n\n{error}",
-        env!("CARGO_PKG_VERSION"),
+        "Nimbus fatal error\nversion: {VERSION}\nbuild: {BUILD_TAG}\ncommit: {BUILD_COMMIT}\nplatform: {} {}\n\n{error}",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -184,8 +184,7 @@ pub fn export_bundle(
         .collect::<Vec<_>>()
         .join("\n");
     let bundle = format!(
-        "Nimbus diagnostics\nversion: {}\nplatform: {} {}\nrenderer: {renderer}\ncontrollers: {}\n\nsettings.json\n{settings}\n\nlog\n{log}\n",
-        env!("CARGO_PKG_VERSION"),
+        "Nimbus diagnostics\nversion: {VERSION}\nbuild: {BUILD_TAG}\ncommit: {BUILD_COMMIT}\nplatform: {} {}\nrenderer: {renderer}\ncontrollers: {}\n\nsettings.json\n{settings}\n\nlog\n{log}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
         if pads.is_empty() { "none".into() } else { pads }
