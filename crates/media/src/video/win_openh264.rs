@@ -8,6 +8,7 @@ pub struct VideoDecoder {
     decoder: Decoder,
     pool: BufferPool,
     consecutive_errors: u32,
+    keyframe_needed: bool,
 }
 
 impl VideoDecoder {
@@ -18,6 +19,7 @@ impl VideoDecoder {
             decoder,
             pool: BufferPool::default(),
             consecutive_errors: 0,
+            keyframe_needed: true,
         })
     }
 
@@ -29,19 +31,35 @@ impl VideoDecoder {
         false
     }
 
-    pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        pts: i64,
+        keyframe: bool,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        if self.keyframe_needed && !keyframe {
+            return Ok(None);
+        }
         match self.decode_inner(data, pts) {
             Ok(frame) => {
+                if keyframe {
+                    self.keyframe_needed = false;
+                }
                 if frame.is_some() {
                     self.consecutive_errors = 0;
                 }
                 Ok(frame)
             }
             Err(error) => {
+                self.keyframe_needed = true;
                 self.consecutive_errors += 1;
                 Err(error)
             }
         }
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        self.keyframe_needed
     }
 
     pub fn consecutive_errors(&self) -> u32 {

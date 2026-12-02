@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, TrySendError, unbounded};
+use crossbeam_channel::{Receiver, unbounded};
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
 use str0m::channel::ChannelId;
@@ -24,7 +24,7 @@ use crate::protocol::messages::{self, MessageEvent};
 
 const WAKER_TOKEN: Token = Token(usize::MAX);
 const GAMEPAD_HEARTBEAT: Duration = Duration::from_millis(16);
-const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const PLAYOUT_MAX: Duration = Duration::from_millis(150);
 const PLAYOUT_STEP: Duration = Duration::from_millis(20);
 const PLAYOUT_DECAY: Duration = Duration::from_millis(5);
@@ -425,8 +425,9 @@ struct Driver {
     ice_down_since: Option<Instant>,
     connected_at: Option<Instant>,
     last_video: Instant,
+    keyframe_needed: bool,
+    waiting_for_clean_frame: bool,
     keyframe_due: Option<Instant>,
-    video_drop_pending: bool,
     playout: PlayoutBuffer,
 
     encoder: InputEncoder,
@@ -478,8 +479,9 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         ice_down_since: None,
         connected_at: None,
         last_video: epoch,
+        keyframe_needed: false,
+        waiting_for_clean_frame: false,
         keyframe_due: None,
-        video_drop_pending: false,
         playout: PlayoutBuffer::new(init.playout_ms),
         encoder: InputEncoder::with_version(init.input_version),
         pads: [None; MAX_GAMEPADS],
@@ -750,7 +752,9 @@ impl Driver {
                     input_changed = true;
                 }
                 Command::RequestKeyframe => {
-                    self.request_keyframe(false);
+                    self.keyframe_needed = true;
+                    self.waiting_for_clean_frame = false;
+                    self.schedule_keyframe(Instant::now());
                 }
                 Command::SetPlayout(ms) => {
                     self.playout.set_target(ms, Instant::now());
@@ -889,12 +893,25 @@ impl Driver {
         Duration::from_secs_f32(((rtt_ms * 2.0).max(jitter_ms) / 1000.0).clamp(0.03, 0.25))
     }
 
+    fn keyframe_interval(&self) -> Duration {
+        let rtt_ms = self.stats.rtt_ms.unwrap_or(0.0);
+        KEYFRAME_REQUEST_MIN_INTERVAL.max(Duration::from_secs_f32(rtt_ms / 1000.0))
+    }
+
+    fn schedule_keyframe(&mut self, now: Instant) {
+        if self.waiting_for_clean_frame {
+            return;
+        }
+        let due = now + self.keyframe_grace();
+        self.keyframe_due = Some(self.keyframe_due.map_or(due, |t| t.min(due)));
+    }
+
     fn request_keyframe(&mut self, force: bool) -> bool {
         let now = Instant::now();
         if !force
             && self
                 .last_keyframe_request
-                .is_some_and(|t| now.duration_since(t) < KEYFRAME_REQUEST_MIN_INTERVAL)
+                .is_some_and(|t| now.duration_since(t) < self.keyframe_interval())
         {
             return false;
         }
@@ -920,41 +937,43 @@ impl Driver {
     }
 
     fn flush_keyframe(&mut self, now: Instant) {
-        if self.keyframe_due.is_some_and(|due| now >= due) {
+        if !self.keyframe_needed {
             self.keyframe_due = None;
-            self.request_keyframe(false);
+            return;
         }
+        if self.waiting_for_clean_frame || self.keyframe_due.is_none_or(|due| now < due) {
+            return;
+        }
+        self.request_keyframe(false);
+        self.keyframe_due = Some(now + self.keyframe_interval());
     }
 
     fn flush_video(&mut self, now: Instant) {
         if self.playout.take_keyframe_needed() {
-            tracing::warn!("playout overflow; requesting keyframe");
-            self.request_keyframe(false);
+            self.keyframe_needed = true;
+            self.waiting_for_clean_frame = false;
+            self.schedule_keyframe(now);
         }
         while let Some(queued) = self.playout.pop_due(now) {
             let frame = queued.frame;
-            match self.sinks.video.try_send(frame) {
-                Ok(()) => self.note_video_queue_depth(),
-                Err(TrySendError::Full(frame)) => {
-                    self.stats.video_queue_full_events += 1;
-                    self.stats.video_queue_stalls += 1;
-                    self.note_video_queue_depth();
-                    self.video_drop_pending = true;
-                    if self.request_keyframe(false) {
-                        self.stats.video_queue_keyframe_requests += 1;
-                    }
-                    tracing::warn!(
-                        queue = self.sinks.video.len(),
-                        capacity = self.sinks.video.capacity().unwrap_or(0),
-                        keyframe = frame.keyframe,
-                        "video queue full; dropping frame"
-                    );
-                    break;
+            let keyframe = frame.keyframe;
+            if self.sinks.video.push(frame) {
+                self.stats.video_queue_full_events += 1;
+                self.stats.video_queue_stalls += 1;
+                self.note_video_queue_depth();
+                if !keyframe {
+                    self.keyframe_needed = true;
+                    self.waiting_for_clean_frame = true;
+                    self.keyframe_due = None;
                 }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.fail("The video pipeline stopped");
-                    break;
-                }
+                tracing::warn!(
+                    queue = self.sinks.video.len(),
+                    capacity = self.sinks.video.capacity(),
+                    keyframe,
+                    "video queue full; dropped oldest frame"
+                );
+            } else {
+                self.note_video_queue_depth();
             }
         }
     }
@@ -1098,22 +1117,27 @@ impl Driver {
             let keyframe =
                 matches!(d.codec_extra, str0m::format::CodecExtra::H264(e) if e.is_keyframe);
             if keyframe {
+                self.keyframe_needed = false;
+                self.waiting_for_clean_frame = false;
                 self.keyframe_due = None;
                 self.last_keyframe_request = None;
             } else if !d.contiguous {
                 self.stats.packets_lost_total += 1;
-                let due = now + self.keyframe_grace();
-                self.keyframe_due = Some(self.keyframe_due.map_or(due, |t| t.min(due)));
+                self.keyframe_needed = true;
+                self.waiting_for_clean_frame = true;
+                self.keyframe_due = None;
+            } else if self.waiting_for_clean_frame {
+                self.waiting_for_clean_frame = false;
+                self.schedule_keyframe(now);
             }
             let contiguous = d.contiguous;
-            let needs_keyframe = std::mem::take(&mut self.video_drop_pending);
             let frame = EncodedVideoFrame {
                 data: d.data,
                 rtp_timestamp,
                 arrival: d.network_time,
                 keyframe,
                 contiguous,
-                needs_keyframe,
+                needs_keyframe: false,
             };
             self.playout.push(frame, now, !contiguous);
         } else if d.mid == self.audio_mid {
@@ -1159,6 +1183,9 @@ impl Driver {
                     self.send(ChannelKind::Message, false, m.into_bytes());
                 }
                 self.request_keyframe(true);
+                self.keyframe_needed = true;
+                self.waiting_for_clean_frame = false;
+                self.keyframe_due = Some(Instant::now() + self.keyframe_interval());
                 let _ = self.sinks.events.send(StreamEvent::Ready);
             }
             Some(MessageEvent::ServerDisconnect { transaction_id }) => {

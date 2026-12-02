@@ -7,14 +7,13 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nimbus_media::audio::{CHANNELS, OpusDecoder, SAMPLE_RATE};
 use nimbus_media::video::{VideoDecoder, VideoFrame};
 use parking_lot::Mutex;
-use xcloud::stream::{Command, EncodedAudioPacket, EncodedVideoFrame, StreamEvent};
+use xcloud::stream::{Command, EncodedAudioPacket, StreamEvent, VideoReceiver};
 
 use crate::audio_out::{self, AudioOut, AudioStats};
 use crate::shared::Shared;
 
 pub use crate::audio_out::AudioStatsSnapshot;
 
-const KEYFRAME_RETRY: Duration = Duration::from_millis(1000);
 const STALL_RESET: Duration = Duration::from_secs(3);
 const TARGET_TOLERANCE: Duration = Duration::from_millis(2);
 
@@ -65,7 +64,7 @@ pub struct VideoPipeline {
 
 impl VideoPipeline {
     pub fn spawn(
-        rx: Receiver<EncodedVideoFrame>,
+        rx: VideoReceiver,
         shared: Arc<Shared>,
         notify: Sender<()>,
         events: Sender<StreamEvent>,
@@ -110,11 +109,7 @@ impl VideoPipeline {
     }
 }
 
-fn request_keyframe(shared: &Shared, last: &mut Option<Instant>, now: Instant) {
-    if last.is_some_and(|t| now.duration_since(t) < KEYFRAME_RETRY) {
-        return;
-    }
-    *last = Some(now);
+fn request_keyframe(shared: &Shared) {
     if let Some(h) = shared.stream.lock().clone() {
         h.send(Command::RequestKeyframe);
     }
@@ -131,7 +126,7 @@ fn open_decoder() -> Option<VideoDecoder> {
 }
 
 fn video_thread(
-    rx: Receiver<EncodedVideoFrame>,
+    rx: VideoReceiver,
     shared: Arc<Shared>,
     notify: Sender<()>,
     mailbox: Arc<Mailbox>,
@@ -144,7 +139,6 @@ fn video_thread(
     stats.lock().backend = dec.backend();
     let mut have_decoded = false;
     let mut waiting_for_keyframe = true;
-    let mut last_keyframe_request: Option<Instant> = None;
     let mut last_output = Instant::now();
     let mut last_reset: Option<Instant> = None;
     let mut avg = 0f32;
@@ -170,32 +164,30 @@ fn video_thread(
                     stats.lock().backend = dec.backend();
                     last_output = now;
                     last_reset = Some(now);
-                    request_keyframe(&shared, &mut last_keyframe_request, now);
+                    request_keyframe(&shared);
                     waiting_for_keyframe = true;
                 }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let now = Instant::now();
-        if f.needs_keyframe && !f.keyframe {
+        if f.needs_keyframe && !f.keyframe && !waiting_for_keyframe {
             waiting_for_keyframe = true;
+            request_keyframe(&shared);
         }
         if f.keyframe {
             if waiting_for_keyframe {
                 tracing::info!("video keyframe received; resuming");
             }
             waiting_for_keyframe = false;
-            last_keyframe_request = None;
         }
         if waiting_for_keyframe {
-            request_keyframe(&shared, &mut last_keyframe_request, now);
             stats.lock().dropped_for_keyframe += 1;
             continue;
         }
 
         let decode_start = Instant::now();
-        match dec.decode(&f.data, f.rtp_timestamp as i64) {
+        match dec.decode(&f.data, f.rtp_timestamp as i64, f.keyframe) {
             Ok(Some(frame)) => {
                 have_decoded = true;
                 let decoded = Instant::now();
@@ -297,8 +289,10 @@ fn video_thread(
                     continue;
                 }
                 tracing::warn!("decode error: {e}");
-                request_keyframe(&shared, &mut last_keyframe_request, now);
-                waiting_for_keyframe = true;
+                if !waiting_for_keyframe {
+                    waiting_for_keyframe = true;
+                    request_keyframe(&shared);
+                }
                 stats.lock().backend = dec.backend();
             }
         }

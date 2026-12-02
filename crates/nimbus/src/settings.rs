@@ -110,7 +110,7 @@ impl Default for Settings {
             playout_ms: 50,
             preset: Preset::Balanced,
             present_fps: 0,
-            zero_copy: true,
+            zero_copy: cfg!(target_os = "macos"),
             locale: "en-US".into(),
             xcloud_region: None,
             check_updates_on_start: false,

@@ -239,6 +239,7 @@ pub struct VideoDecoder {
     pad: Vec<u8>,
     pool: BufferPool,
     consecutive_errors: u32,
+    keyframe_needed: bool,
     dmabuf_failure_logged: bool,
     dmabuf_layout_logged: bool,
 }
@@ -321,6 +322,7 @@ impl VideoDecoder {
                 pad: Vec::with_capacity(512 * 1024),
                 pool: BufferPool::default(),
                 consecutive_errors: 0,
+                keyframe_needed: true,
                 dmabuf_failure_logged: false,
                 dmabuf_layout_logged: false,
             };
@@ -375,13 +377,30 @@ impl VideoDecoder {
         self.hw_format.is_some()
     }
 
-    pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        pts: i64,
+        keyframe: bool,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        if self.keyframe_needed && !keyframe {
+            return Ok(None);
+        }
         let result = self.decode_inner(data, pts);
+        if result.is_err() {
+            self.keyframe_needed = true;
+        } else if keyframe {
+            self.keyframe_needed = false;
+        }
         if result.is_err() && self.is_hardware() && self.consecutive_errors > 8 {
             tracing::warn!("VA-API decoder keeps failing, switching to software decoding");
             *self = Self::with_preference(HwPreference::SoftwareOnly)?;
         }
         result
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        self.keyframe_needed
     }
 
     fn decode_inner(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {

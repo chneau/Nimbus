@@ -124,6 +124,7 @@ pub struct VideoDecoder {
     output: Box<Output>,
     sample: Vec<u8>,
     consecutive_errors: u32,
+    keyframe_needed: bool,
 }
 
 unsafe impl Send for VideoDecoder {}
@@ -142,6 +143,7 @@ impl VideoDecoder {
             output: Box::default(),
             sample: Vec::with_capacity(512 * 1024),
             consecutive_errors: 0,
+            keyframe_needed: true,
         })
     }
 
@@ -234,7 +236,29 @@ impl VideoDecoder {
         Ok(())
     }
 
-    pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        pts: i64,
+        keyframe: bool,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        if self.keyframe_needed && !keyframe {
+            return Ok(None);
+        }
+        let result = self.decode_inner(data, pts);
+        if result.is_err() {
+            self.keyframe_needed = true;
+        } else if keyframe {
+            self.keyframe_needed = false;
+        }
+        result
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        self.keyframe_needed
+    }
+
+    fn decode_inner(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {
         self.sample.clear();
         let mut new_sps = None;
         let mut new_pps = None;

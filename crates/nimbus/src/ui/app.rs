@@ -714,7 +714,7 @@ impl App {
         let attempt = self.recovery.as_ref().map_or(0, |r| r.attempt);
         let id = self.next_stream_id;
         self.next_stream_id += 1;
-        let (video_tx, video_rx) = bounded(VIDEO_QUEUE_CAPACITY);
+        let (video_tx, video_rx) = xcloud::stream::video_channel(VIDEO_QUEUE_CAPACITY);
         let (audio_tx, audio_rx) = bounded(64);
         let (events_tx, events_rx) = unbounded();
         let video = VideoPipeline::spawn(

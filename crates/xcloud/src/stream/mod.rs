@@ -1,10 +1,12 @@
 pub mod rtc;
 pub mod session;
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{RecvTimeoutError, Sender};
 
 pub use session::{CodecPreference, SessionProgress, StreamConfig, StreamSession, start_stream};
 
@@ -84,9 +86,130 @@ pub enum Command {
     Shutdown,
 }
 
+struct VideoQueue {
+    frames: Mutex<VecDeque<EncodedVideoFrame>>,
+    ready: Condvar,
+    capacity: usize,
+    senders: AtomicUsize,
+    closed: Mutex<bool>,
+}
+
+pub struct VideoSink {
+    queue: Arc<VideoQueue>,
+}
+
+pub struct VideoReceiver {
+    queue: Arc<VideoQueue>,
+}
+
+pub fn video_channel(capacity: usize) -> (VideoSink, VideoReceiver) {
+    let queue = Arc::new(VideoQueue {
+        frames: Mutex::new(VecDeque::with_capacity(capacity)),
+        ready: Condvar::new(),
+        capacity,
+        senders: AtomicUsize::new(1),
+        closed: Mutex::new(false),
+    });
+    (
+        VideoSink {
+            queue: queue.clone(),
+        },
+        VideoReceiver { queue },
+    )
+}
+
+impl Clone for VideoSink {
+    fn clone(&self) -> Self {
+        self.queue.senders.fetch_add(1, Ordering::Relaxed);
+        Self {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+impl Drop for VideoSink {
+    fn drop(&mut self) {
+        if self.queue.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self
+                .queue
+                .closed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = true;
+            self.queue.ready.notify_all();
+        }
+    }
+}
+
+impl VideoSink {
+    pub fn push(&self, mut frame: EncodedVideoFrame) -> bool {
+        let mut frames = self
+            .queue
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dropped = frames.len() >= self.queue.capacity;
+        if dropped {
+            frames.pop_front();
+            if !frame.keyframe {
+                frame.needs_keyframe = true;
+            }
+        }
+        frames.push_back(frame);
+        self.queue.ready.notify_one();
+        dropped
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.queue.capacity
+    }
+}
+
+impl VideoReceiver {
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<EncodedVideoFrame, RecvTimeoutError> {
+        let mut frames = self
+            .queue
+            .frames
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if frames.is_empty() {
+            let (next, _) = self
+                .queue
+                .ready
+                .wait_timeout(frames, timeout)
+                .unwrap_or_else(|error| error.into_inner());
+            frames = next;
+        }
+        if let Some(frame) = frames.pop_front() {
+            return Ok(frame);
+        }
+        if *self
+            .queue
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            Err(RecvTimeoutError::Disconnected)
+        } else {
+            Err(RecvTimeoutError::Timeout)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StreamSinks {
-    pub video: Sender<EncodedVideoFrame>,
+    pub video: VideoSink,
     pub audio: Sender<EncodedAudioPacket>,
     pub events: Sender<StreamEvent>,
 }
