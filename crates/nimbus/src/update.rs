@@ -187,7 +187,13 @@ async fn download(client: &reqwest::Client, url: &str, path: &Path) -> Result<St
     file.flush()
         .await
         .map_err(|e| format!("Could not finish update file: {e}"))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    use std::fmt::Write as _;
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hash, "{byte:02x}");
+    }
+    Ok(hash)
 }
 
 fn expected_checksum(checksums: &str) -> Option<String> {
