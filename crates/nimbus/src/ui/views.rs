@@ -77,17 +77,65 @@ fn busy(ui: &mut Ui, reduce_motion: bool, size: f32) {
     }
 }
 
+fn scroll_bottom_margin(ui: &Ui) -> f32 {
+    let zoom = ui.ctx().zoom_factor();
+    let pixels = if zoom < 0.95 {
+        40.0
+    } else if zoom < 1.05 {
+        48.0
+    } else if zoom < 1.2 {
+        36.0
+    } else {
+        35.0
+    };
+    pixels / ui.pixels_per_point()
+}
+
 fn focus_scroll(ui: &Ui, resp: &egui::Response) {
     if resp.has_focus() && focus_following(ui) {
-        // Keep the focus ring's outside stroke visible without re-centering
-        // items that are already on screen.
-        ui.scroll_to_rect(resp.rect.expand(8.0), None);
+        ui.scroll_to_rect(resp.rect.expand(scroll_bottom_margin(ui)), None);
     }
 }
 
 fn focus_scroll_rect(ui: &Ui, rect: egui::Rect) {
     if focus_following(ui) {
-        ui.scroll_to_rect(rect.expand(8.0), None);
+        ui.scroll_to_rect(rect.expand(scroll_bottom_margin(ui)), None);
+    }
+}
+
+fn mask_scroll_edges<R>(ui: &Ui, output: &egui::scroll_area::ScrollAreaOutput<R>, fill: Color32) {
+    let bottom = ui.max_rect().bottom().max(output.inner_rect.bottom());
+    mask_scroll_edges_at(ui, output, fill, bottom, scroll_bottom_margin(ui));
+}
+
+fn mask_scroll_edges_at<R>(
+    ui: &Ui,
+    output: &egui::scroll_area::ScrollAreaOutput<R>,
+    fill: Color32,
+    bottom: f32,
+    mask: f32,
+) {
+    let viewport = output.inner_rect;
+    let max_offset = (output.content_size.y - viewport.height()).max(0.0);
+    if max_offset <= 0.0 || viewport.height() <= mask * 2.0 {
+        return;
+    }
+    let offset = output.state.clamped_offset().y;
+    let layer = egui::LayerId::new(egui::Order::Foreground, output.id.with("scroll-mask"));
+    let painter = ui.ctx().layer_painter(layer);
+    if offset > 0.5 {
+        let rect = egui::Rect::from_min_max(
+            viewport.left_top(),
+            egui::pos2(viewport.right(), viewport.top() + mask),
+        );
+        painter.rect_filled(rect, 0.0, fill);
+    }
+    if offset < max_offset - 0.5 {
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(viewport.left(), bottom - mask),
+            egui::pos2(viewport.right(), bottom),
+        );
+        painter.rect_filled(rect, 0.0, fill);
     }
 }
 
@@ -115,8 +163,9 @@ fn login(app: &mut App, ui: &mut Ui) {
     let mut action_cancel = false;
     let mut open_url = None;
     let focus_reset = app.request_focus_reset;
-    egui::ScrollArea::vertical()
+    let login_scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 let compact = ui.available_height() < 780.0;
@@ -231,6 +280,7 @@ fn login(app: &mut App, ui: &mut Ui) {
         }
     });
         });
+    mask_scroll_edges(ui, &login_scroll, Color32::BLACK);
     if let Some(url) = open_url {
         let _ = webbrowser::open(&url);
     }
@@ -339,8 +389,9 @@ fn consoles(app: &mut App, ui: &mut Ui) {
     });
     let mut start = None;
     let scroll = app.ui_scroll;
-    egui::ScrollArea::vertical()
+    let consoles_scroll = egui::ScrollArea::vertical()
         .auto_shrink(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.scroll_with_delta(scroll);
             match &app.consoles {
@@ -463,6 +514,7 @@ fn consoles(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+    mask_scroll_edges(ui, &consoles_scroll, Color32::BLACK);
     if let Some(t) = start {
         app.start_stream(t);
     }
@@ -616,8 +668,9 @@ fn cloud(app: &mut App, ui: &mut Ui) {
     let mut clear_search = false;
     let mut first = app.request_focus_reset;
     let scroll = app.ui_scroll;
-    egui::ScrollArea::vertical()
+    let cloud_scroll = egui::ScrollArea::vertical()
         .auto_shrink(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.scroll_with_delta(scroll);
             if !recent.is_empty() {
@@ -654,6 +707,7 @@ fn cloud(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+    mask_scroll_edges(ui, &cloud_scroll, Color32::BLACK);
     if clear_search {
         app.search.clear();
     }
@@ -729,8 +783,9 @@ fn settings(app: &mut App, ui: &mut Ui) {
     let focus_reset = app.request_focus_reset;
     let reduce_motion = app.settings.reduce_motion;
     let scroll = app.ui_scroll;
-    egui::ScrollArea::vertical()
+    let settings_scroll = egui::ScrollArea::vertical()
         .auto_shrink(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.scroll_with_delta(scroll);
             let s = &mut app.settings;
@@ -1090,6 +1145,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 .color(TEXT_DIM),
             );
         });
+    mask_scroll_edges(ui, &settings_scroll, Color32::BLACK);
     if let Some(url) = open_release {
         let _ = webbrowser::open(&url);
     }
@@ -1407,11 +1463,20 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             }
                         });
                         };
-                        if screen.height() < 760.0 {
-                            egui::ScrollArea::vertical()
+                        if screen.height() < 700.0 {
+                            let menu_scroll = egui::ScrollArea::vertical()
                                 .max_height((screen.height() - 64.0).max(260.0))
                                 .auto_shrink([true, true])
                                 .show(ui, |ui| menu_body(ui));
+                            let bottom = screen.bottom() - 28.0;
+                            let mask = 172.0 / ui.pixels_per_point();
+                            mask_scroll_edges_at(
+                                ui,
+                                &menu_scroll,
+                                Color32::from_rgb(24, 27, 26),
+                                bottom,
+                                mask,
+                            );
                         } else {
                             menu_body(ui);
                         }
