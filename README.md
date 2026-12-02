@@ -100,6 +100,20 @@ This fork also ships **prebuilt Deck binaries**: grab
 [Releases](https://github.com/chneau/Nimbus/releases), or build the same
 artifact with `mise run deck:build`.
 
+### One-line installer
+
+Close Steam first, then run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/chneau/Nimbus/main/scripts/install-deck.sh | bash
+```
+
+It installs `~/Applications/nimbus`, the icon and desktop entry, verifies the
+release checksum, and adds a Nimbus non-Steam shortcut to the active Steam
+user. If Steam is open, close it and rerun; or use
+`--stop-steam` to shut Steam down first. Other flags: `--version TAG`,
+`--no-shortcut`, `--prefix DIR`.
+
 `mise run deck:build` (needs Docker, e.g. OrbStack / Docker Desktop) builds in
 an Ubuntu 22.04 container (glibc 2.35), using the same mise toolchain plus a
 minimal static FFmpeg (H.264 decoder + VA-API, built from source), and
@@ -210,7 +224,7 @@ state), **xcloud-net** (WebRTC + data channels, woken instantly via
 
 ```
 mise.toml       toolchains, FFMPEG_DIR, tasks
-scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
+scripts/        build-ffmpeg.sh (Deck build), install-deck.sh, mock-media.sh, mock.sh
 ```
 
 ## Status and limitations
