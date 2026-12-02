@@ -1,11 +1,16 @@
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
 #[cfg(target_os = "linux")]
-use nimbus_media::video::{DmaBufImage, DmaBufPlaneFormat};
+use nimbus_media::video::DmaBufLease;
+use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
 
 use crate::settings::{PresentPref, Upscaling};
+
+#[cfg(target_os = "linux")]
+mod dmabuf;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -49,13 +54,43 @@ struct FsrTargets {
     blit_bind_group: wgpu::BindGroup,
 }
 
+#[derive(Clone)]
 struct VideoTextures {
     width: u32,
     height: u32,
     layout: PixelLayout,
     zero_copy: bool,
     planes: Vec<wgpu::Texture>,
+    _views: Vec<wgpu::TextureView>,
     bind_group: wgpu::BindGroup,
+    #[cfg(target_os = "linux")]
+    import_key: Option<DmaImportKey>,
+    #[cfg(target_os = "linux")]
+    vk_image: ash::vk::Image,
+    #[cfg(target_os = "linux")]
+    dmabuf: Arc<Mutex<DmabufEntry>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, PartialEq, Eq)]
+struct DmaImportKey {
+    generation: u64,
+    width: u32,
+    height: u32,
+    modifier: u64,
+    luma_offset: u64,
+    luma_stride: u64,
+    chroma_offset: u64,
+    chroma_stride: u64,
+    chroma_width: u32,
+    chroma_height: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct DmabufEntry {
+    owned: bool,
+    lease: Option<DmaBufLease>,
 }
 
 pub struct Renderer {
@@ -76,7 +111,9 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     fsr_params: wgpu::Buffer,
-    dummy: wgpu::Texture,
+    dummy_view: wgpu::TextureView,
+    #[cfg(target_os = "linux")]
+    dmabuf: Option<dmabuf::DmabufState>,
     video: Option<VideoTextures>,
     video_params: VideoParams,
     fsr: Option<FsrTargets>,
@@ -139,9 +176,12 @@ impl Renderer {
         let info = adapter.get_info();
         tracing::info!(name = %info.name, backend = ?info.backend, "GPU adapter");
         let dma_feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        let nv12_feature = wgpu::Features::TEXTURE_FORMAT_NV12;
         let adapter_dma = adapter.features().contains(dma_feature);
-        let required_features = if adapter_dma {
-            dma_feature
+        let adapter_nv12 = adapter.features().contains(nv12_feature);
+        let interop = adapter_dma && adapter_nv12 && info.backend == wgpu::Backend::Vulkan;
+        let required_features = if interop {
+            dma_feature | nv12_feature
         } else {
             wgpu::Features::empty()
         };
@@ -154,16 +194,19 @@ impl Renderer {
         }))
         .context("request_device")?;
         #[cfg(target_os = "linux")]
-        {
+        let dmabuf_capable = {
             let device_dma = device.features().contains(dma_feature);
-            let capable = adapter_dma && info.backend == wgpu::Backend::Vulkan && device_dma;
+            let device_nv12 = device.features().contains(nv12_feature);
+            let capable = interop && device_dma && device_nv12;
             let enabled = zero_copy && capable;
             nimbus_media::video::set_dmabuf_capable(capable);
             nimbus_media::video::set_dmabuf_supported(enabled);
             tracing::info!(
                 dmabuf = enabled,
                 adapter_dma,
+                adapter_nv12,
                 device_dma,
+                device_nv12,
                 backend = ?info.backend,
                 "video interop"
             );
@@ -174,14 +217,17 @@ impl Renderer {
                     "wgpu backend is not Vulkan"
                 } else if !adapter_dma {
                     "adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
-                } else if !device_dma {
-                    "device lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
+                } else if !adapter_nv12 {
+                    "adapter lacks TEXTURE_FORMAT_NV12"
+                } else if !device_dma || !device_nv12 {
+                    "device lacks DMA-BUF or NV12 support"
                 } else {
                     "DMA-BUF unavailable"
                 };
                 tracing::warn!(reason, "video interop disabled");
             }
-        }
+            capable
+        };
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -450,6 +496,7 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let dummy_view = dummy.create_view(&wgpu::TextureViewDescriptor::default());
 
         let egui = egui_wgpu::Renderer::new(
             &device,
@@ -466,6 +513,10 @@ impl Renderer {
         let metal_cache = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.and_then(|hal| {
             nimbus_media::video::videotoolbox::MetalTextureCache::new(hal.raw_device())
         });
+        #[cfg(target_os = "linux")]
+        let dmabuf = dmabuf_capable
+            .then(|| dmabuf::DmabufState::new(&device))
+            .flatten();
 
         Ok(Self {
             device,
@@ -484,7 +535,9 @@ impl Renderer {
             sampler,
             params,
             fsr_params,
-            dummy,
+            dummy_view,
+            #[cfg(target_os = "linux")]
+            dmabuf,
             video: None,
             video_params: VideoParams {
                 texel: [0.0; 2],
@@ -613,6 +666,8 @@ impl Renderer {
     }
 
     pub fn clear_video(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.clear_dmabuf();
         self.video = None;
         self.fsr = None;
     }
@@ -621,11 +676,10 @@ impl Renderer {
         self.video.is_some()
     }
 
-    fn bind_group(&self, planes: &[wgpu::Texture]) -> wgpu::BindGroup {
-        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let y = view(&planes[0]);
-        let u = view(&planes[1]);
-        let v = planes.get(2).map(view).unwrap_or_else(|| view(&self.dummy));
+    fn bind_group(&self, views: &[wgpu::TextureView]) -> wgpu::BindGroup {
+        let y = &views[0];
+        let u = &views[1];
+        let v = views.get(2).unwrap_or(&self.dummy_view);
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video"),
             layout: &self.bind_layout,
@@ -640,114 +694,18 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&y),
+                    resource: wgpu::BindingResource::TextureView(y),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&u),
+                    resource: wgpu::BindingResource::TextureView(u),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&v),
+                    resource: wgpu::BindingResource::TextureView(v),
                 },
             ],
         })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn dmabuf_texture_format(format: DmaBufPlaneFormat) -> wgpu::TextureFormat {
-        match format {
-            DmaBufPlaneFormat::R8 => wgpu::TextureFormat::R8Unorm,
-            DmaBufPlaneFormat::Rg8 => wgpu::TextureFormat::Rg8Unorm,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn upload_dmabuf(&mut self, img: &DmaBufImage) -> bool {
-        let Some(hal_device) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
-            return false;
-        };
-        let mut textures = Vec::with_capacity(img.plane_count());
-        for (i, plane) in img.planes().enumerate() {
-            let format = Self::dmabuf_texture_format(plane.format);
-            let size = wgpu::Extent3d {
-                width: plane.width,
-                height: plane.height,
-                depth_or_array_layers: 1,
-            };
-            let hal_desc = wgpu::hal::TextureDescriptor {
-                label: Some("dmabuf plane"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::wgt::TextureUses::RESOURCE,
-                memory_flags: wgpu::hal::MemoryFlags::empty(),
-                view_formats: Vec::new(),
-            };
-            let fd = match plane.fd.try_clone() {
-                Ok(fd) => fd,
-                Err(e) => {
-                    tracing::warn!("dmabuf fd clone failed: {e}");
-                    return false;
-                }
-            };
-            let hal_texture = match unsafe {
-                hal_device.texture_from_dmabuf_fd(
-                    fd,
-                    &hal_desc,
-                    plane.modifier,
-                    plane.stride,
-                    plane.offset,
-                )
-            } {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!(
-                        plane = i,
-                        format = ?format,
-                        modifier = format!("0x{:x}", plane.modifier),
-                        stride = plane.stride,
-                        offset = plane.offset,
-                        "dmabuf texture import failed: {e}"
-                    );
-                    return false;
-                }
-            };
-            let desc = wgpu::TextureDescriptor {
-                label: Some("dmabuf plane"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            };
-            let texture = unsafe {
-                self.device
-                    .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
-                        hal_texture,
-                        &desc,
-                        wgpu::wgt::TextureUses::RESOURCE,
-                    )
-            };
-            textures.push(texture);
-        }
-        let bind_group = self.bind_group(&textures);
-        let Some(first) = img.planes().next() else {
-            return false;
-        };
-        self.video = Some(VideoTextures {
-            width: first.width,
-            height: first.height,
-            layout: img.layout,
-            zero_copy: true,
-            planes: textures,
-            bind_group,
-        });
-        true
     }
 
     fn ensure_cpu_textures(&mut self, img: &CpuImage, width: u32, height: u32) {
@@ -787,7 +745,11 @@ impl Renderer {
                 make(p[2].width, p[2].height, wgpu::TextureFormat::R8Unorm, "V"),
             ],
         };
-        let bind_group = self.bind_group(&planes);
+        let views: Vec<wgpu::TextureView> = planes
+            .iter()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+        let bind_group = self.bind_group(&views);
         tracing::info!(width, height, layout = ?img.layout, "video upload textures (re)created");
         self.video = Some(VideoTextures {
             width,
@@ -795,7 +757,14 @@ impl Renderer {
             layout: img.layout,
             zero_copy: false,
             planes,
+            _views: views,
             bind_group,
+            #[cfg(target_os = "linux")]
+            import_key: None,
+            #[cfg(target_os = "linux")]
+            vk_image: ash::vk::Image::null(),
+            #[cfg(target_os = "linux")]
+            dmabuf: Arc::new(Mutex::new(DmabufEntry::default())),
         });
     }
 
@@ -878,7 +847,11 @@ impl Renderer {
             })
             .collect();
         let first = self.video.as_ref().is_none_or(|v| !v.zero_copy);
-        let bind_group = self.bind_group(&textures);
+        let views: Vec<wgpu::TextureView> = textures
+            .iter()
+            .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+        let bind_group = self.bind_group(&views);
         if first {
             tracing::info!(
                 width = pb.width(),
@@ -892,6 +865,7 @@ impl Renderer {
             layout: PixelLayout::Nv12,
             zero_copy: true,
             planes: textures,
+            _views: views,
             bind_group,
         });
         true
@@ -907,10 +881,17 @@ impl Renderer {
             FrameImage::PixelBuffer(_) => "zero-copy upload",
         };
         match &frame.image {
-            FrameImage::Cpu(img) => self.upload_cpu(img, frame.width, frame.height),
+            FrameImage::Cpu(img) => {
+                #[cfg(target_os = "linux")]
+                if self.video.as_ref().is_some_and(|video| video.zero_copy) {
+                    self.clear_dmabuf();
+                }
+                self.upload_cpu(img, frame.width, frame.height)
+            }
             #[cfg(target_os = "linux")]
             FrameImage::DmaBuf(img) => {
                 if !self.upload_dmabuf(img) {
+                    self.clear_dmabuf();
                     nimbus_media::video::set_dmabuf_supported(false);
                     tracing::warn!("dmabuf import failed; falling back to CPU frames");
                 }
@@ -1120,6 +1101,8 @@ impl Renderer {
         output: egui::FullOutput,
         pixels_per_point: f32,
     ) -> Option<FrameInfo> {
+        #[cfg(target_os = "linux")]
+        self.poll_dmabuf();
         let surface_start = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Some(t),

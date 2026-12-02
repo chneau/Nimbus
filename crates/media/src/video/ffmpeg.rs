@@ -1,12 +1,15 @@
 use std::ffi::CStr;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 
 use ffmpeg_sys_next as ff;
 
 use super::{
-    BufferPool, CpuImage, DmaBufImage, DmaBufPlane, DmaBufPlaneFormat, FrameImage, Matrix,
-    PixelLayout, Plane, VideoFrame,
+    AvFrameLease, BufferPool, CpuImage, DmaBufImage, DmaBufLease, DmaBufObject, DmaBufPlane,
+    DmaBufPlaneFormat, FrameImage, Matrix, PixelLayout, Plane, VideoFrame,
 };
 use crate::MediaError;
 
@@ -17,12 +20,13 @@ const DRM_FORMAT_GR88: u32 = 0x3838_5247;
 const DRM_FORMAT_RG88: u32 = 0x3838_4752;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
+static DECODER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy)]
 struct DmaBufPlaneSpec {
     object_index: usize,
     offset: u64,
     pitch: u64,
-    modifier: u64,
     format: DmaBufPlaneFormat,
     width: u32,
     height: u32,
@@ -85,11 +89,13 @@ fn dmabuf_layout(
             if object.format_modifier == DRM_FORMAT_MOD_INVALID {
                 return Err("DRM plane modifier is invalid".into());
             }
+            if plane.offset as u64 + plane.pitch as u64 * height as u64 > object.size as u64 {
+                return Err("DRM plane exceeds its object".into());
+            }
             planes[*count] = Some(DmaBufPlaneSpec {
                 object_index: plane.object_index as usize,
                 offset: plane.offset as u64,
                 pitch: plane.pitch as u64,
-                modifier: object.format_modifier,
                 format,
                 width,
                 height,
@@ -235,6 +241,7 @@ pub struct VideoDecoder {
     drm_frame: *mut ff::AVFrame,
     hw_device: *mut ff::AVBufferRef,
     hw_format: Option<ff::AVPixelFormat>,
+    generation: u64,
     backend: &'static str,
     pad: Vec<u8>,
     pool: BufferPool,
@@ -242,6 +249,9 @@ pub struct VideoDecoder {
     keyframe_needed: bool,
     dmabuf_failure_logged: bool,
     dmabuf_layout_logged: bool,
+    dmabuf_skip_logged: bool,
+    lease_tx: Sender<Box<AvFrameLease>>,
+    lease_rx: Receiver<Box<AvFrameLease>>,
 }
 
 unsafe impl Send for VideoDecoder {}
@@ -310,6 +320,7 @@ impl VideoDecoder {
             if ctx.is_null() {
                 return Err(MediaError::Init("avcodec_alloc_context3 failed".into()));
             }
+            let (lease_tx, lease_rx) = std::sync::mpsc::channel();
             let mut dec = VideoDecoder {
                 ctx,
                 pkt: ff::av_packet_alloc(),
@@ -318,6 +329,7 @@ impl VideoDecoder {
                 drm_frame: ff::av_frame_alloc(),
                 hw_device: ptr::null_mut(),
                 hw_format: None,
+                generation: DECODER_GENERATION.fetch_add(1, Ordering::Relaxed),
                 backend: "Software",
                 pad: Vec::with_capacity(512 * 1024),
                 pool: BufferPool::default(),
@@ -325,6 +337,9 @@ impl VideoDecoder {
                 keyframe_needed: true,
                 dmabuf_failure_logged: false,
                 dmabuf_layout_logged: false,
+                dmabuf_skip_logged: false,
+                lease_tx,
+                lease_rx,
             };
             (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as i32;
             (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST;
@@ -404,6 +419,9 @@ impl VideoDecoder {
     }
 
     fn decode_inner(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, MediaError> {
+        while let Ok(frame) = self.lease_rx.try_recv() {
+            drop(frame);
+        }
         self.pad.clear();
         self.pad.extend_from_slice(data);
         self.pad
@@ -515,6 +533,54 @@ impl VideoDecoder {
                     return Ok(None);
                 }
             };
+            if parsed.layout != PixelLayout::Nv12 {
+                if !self.dmabuf_skip_logged {
+                    tracing::debug!(
+                        layout = ?parsed.layout,
+                        "DMA-BUF layout requires CPU transfer"
+                    );
+                    self.dmabuf_skip_logged = true;
+                }
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
+            }
+            if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+                if !self.dmabuf_skip_logged {
+                    tracing::debug!(width, height, "odd NV12 size requires CPU transfer");
+                    self.dmabuf_skip_logged = true;
+                }
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
+            }
+            if (*desc).nb_objects != 1 {
+                if !self.dmabuf_skip_logged {
+                    tracing::debug!(
+                        objects = (*desc).nb_objects,
+                        "DMA-BUF NV12 spans multiple objects; using CPU transfer"
+                    );
+                    self.dmabuf_skip_logged = true;
+                }
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
+            }
+            let mut objects = Vec::with_capacity((*desc).nb_objects as usize);
+            for object in &(&*desc).objects[..(*desc).nb_objects as usize] {
+                if object.fd < 0 || object.format_modifier == DRM_FORMAT_MOD_INVALID {
+                    self.note_dmabuf_failure("DRM object descriptor is invalid");
+                    ff::av_frame_unref(self.drm_frame);
+                    return Ok(None);
+                }
+                let fd = libc::dup(object.fd);
+                if fd < 0 {
+                    self.note_dmabuf_failure("dup(DRM object fd) failed");
+                    ff::av_frame_unref(self.drm_frame);
+                    return Ok(None);
+                }
+                objects.push(DmaBufObject {
+                    fd: OwnedFd::from_raw_fd(fd),
+                    modifier: object.format_modifier,
+                });
+            }
             let mut planes: [Option<DmaBufPlane>; 3] = [None, None, None];
             for (i, spec) in parsed.planes.iter().take(parsed.count).enumerate() {
                 let Some(spec) = spec.as_ref() else {
@@ -522,22 +588,26 @@ impl VideoDecoder {
                     ff::av_frame_unref(self.drm_frame);
                     return Ok(None);
                 };
-                let object = &(*desc).objects[spec.object_index];
-                let fd = libc::dup(object.fd);
-                if fd < 0 {
-                    self.note_dmabuf_failure("dup(DRM plane fd) failed");
-                    ff::av_frame_unref(self.drm_frame);
-                    return Ok(None);
-                }
                 planes[i] = Some(DmaBufPlane {
-                    fd: OwnedFd::from_raw_fd(fd),
+                    object: spec.object_index,
                     offset: spec.offset,
                     stride: spec.pitch,
-                    modifier: spec.modifier,
                     format: spec.format,
                     width: spec.width,
                     height: spec.height,
                 });
+            }
+            let same_object = match (planes[0].as_ref(), planes[1].as_ref()) {
+                (Some(luma), Some(chroma)) => luma.object == chroma.object,
+                _ => false,
+            };
+            if !same_object {
+                if !self.dmabuf_skip_logged {
+                    tracing::debug!("DMA-BUF NV12 planes span objects; using CPU transfer");
+                    self.dmabuf_skip_logged = true;
+                }
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
             }
             if !self.dmabuf_layout_logged {
                 let layer_formats = (&(*desc).layers)[..(*desc).nb_layers as usize]
@@ -556,8 +626,16 @@ impl VideoDecoder {
                 tracing::info!(
                     layers = (*desc).nb_layers,
                     layer_formats,
+                    objects = (*desc).nb_objects,
                     planes = parsed.count,
                     plane_formats,
+                    surface = f.data[3] as usize as u64,
+                    modifier = format!(
+                        "0x{:x}",
+                        (&(*desc).objects)[..(*desc).nb_objects as usize]
+                            .first()
+                            .map_or(DRM_FORMAT_MOD_INVALID, |object| object.format_modifier)
+                    ),
                     layout = ?parsed.layout,
                     "DMA-BUF import layout"
                 );
@@ -571,6 +649,14 @@ impl VideoDecoder {
                 ff::AVColorSpace::AVCOL_SPC_UNSPECIFIED if height < 720 => Matrix::Bt601,
                 _ => Matrix::Bt709,
             };
+            let lease_frame = ff::av_frame_alloc();
+            if lease_frame.is_null() {
+                self.note_dmabuf_failure("av_frame_alloc failed for DMA-BUF lease");
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
+            }
+            ff::av_frame_move_ref(lease_frame, self.drm_frame);
+            let lease = DmaBufLease::new(lease_frame, self.lease_tx.clone());
             let frame = VideoFrame {
                 width,
                 height,
@@ -578,11 +664,16 @@ impl VideoDecoder {
                 matrix,
                 pts: f.pts,
                 image: FrameImage::DmaBuf(DmaBufImage {
-                    layout: parsed.layout,
+                    layout: PixelLayout::Nv12,
+                    width,
+                    height,
+                    generation: self.generation,
+                    surface: f.data[3] as usize as u64,
+                    objects,
                     planes,
+                    lease: Mutex::new(Some(lease)),
                 }),
             };
-            ff::av_frame_unref(self.drm_frame);
             Ok(Some(frame))
         }
     }
@@ -684,6 +775,9 @@ impl VideoDecoder {
 
 impl Drop for VideoDecoder {
     fn drop(&mut self) {
+        while let Ok(frame) = self.lease_rx.try_recv() {
+            drop(frame);
+        }
         unsafe {
             ff::av_frame_free(&mut self.frame);
             ff::av_frame_free(&mut self.sw_frame);

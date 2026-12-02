@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::Sender;
 
 #[cfg(target_os = "linux")]
 static DMA_BUF_SUPPORTED: AtomicBool = AtomicBool::new(false);
@@ -123,11 +125,16 @@ pub enum DmaBufPlaneFormat {
 }
 
 #[cfg(target_os = "linux")]
-pub struct DmaBufPlane {
+pub struct DmaBufObject {
     pub fd: OwnedFd,
+    pub modifier: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub struct DmaBufPlane {
+    pub object: usize,
     pub offset: u64,
     pub stride: u64,
-    pub modifier: u64,
     pub format: DmaBufPlaneFormat,
     pub width: u32,
     pub height: u32,
@@ -136,7 +143,13 @@ pub struct DmaBufPlane {
 #[cfg(target_os = "linux")]
 pub struct DmaBufImage {
     pub layout: PixelLayout,
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+    pub surface: u64,
+    pub objects: Vec<DmaBufObject>,
     pub planes: [Option<DmaBufPlane>; 3],
+    pub lease: Mutex<Option<DmaBufLease>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -147,6 +160,63 @@ impl DmaBufImage {
 
     pub fn plane_count(&self) -> usize {
         self.planes.iter().flatten().count()
+    }
+
+    pub fn take_lease(&self) -> Option<DmaBufLease> {
+        self.lease
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct DmaBufLease {
+    frame: Option<Box<AvFrameLease>>,
+    sink: Sender<Box<AvFrameLease>>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct AvFrameLease {
+    frame: *mut ffmpeg_sys_next::AVFrame,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for AvFrameLease {}
+
+#[cfg(target_os = "linux")]
+impl Drop for AvFrameLease {
+    fn drop(&mut self) {
+        unsafe { ffmpeg_sys_next::av_frame_free(&mut self.frame) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufLease {
+    pub(super) fn new(
+        frame: *mut ffmpeg_sys_next::AVFrame,
+        sink: Sender<Box<AvFrameLease>>,
+    ) -> Self {
+        Self {
+            frame: Some(Box::new(AvFrameLease { frame })),
+            sink,
+        }
+    }
+
+    pub fn release(&mut self) {
+        let Some(frame) = self.frame.take() else {
+            return;
+        };
+        if self.sink.send(frame).is_err() {
+            tracing::debug!("dmabuf frame lease returned after the decoder stopped");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DmaBufLease {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

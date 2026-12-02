@@ -221,7 +221,7 @@ Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and sessio
 | Sharpening | contrast-adaptive sharpening strength; RCAS strength when upscaling |
 | Market language | locale used for the catalog/API |
 | Start fullscreen | launch the window fullscreen |
-| Zero-copy DMA-BUF | next-stream toggle for VA-API → Vulkan import; off by default on Linux, CPU transfer otherwise |
+| Zero-copy DMA-BUF | next-stream toggle for VA-API → Vulkan NV12 import; off by default on Linux, CPU transfer otherwise |
 | Check for updates on start | optional GitHub release check; never installs automatically |
 | Reset settings | restore defaults (does not sign out) |
 | Stick deadzone | applies live |
@@ -299,12 +299,16 @@ scripts/        build-ffmpeg.sh (Deck build), install-deck.sh, mock-media.sh, mo
   or D3D11VA path yet. Self-update is supported only for the Linux/Steam Deck
   build.
 * The Steam Deck still uses FFmpeg (H.264 + VA-API only). The DMA-BUF import
-  path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF`; when it is present the
-  decoder tries VA-API → DRM PRIME → Vulkan, and when it is absent or a map
-  fails it transfers the frame to CPU memory. Startup logs name the exact
-  missing feature, mapping error or import failure. DMA-BUF import stalls the
-  Deck frame path under load, so it is off by default on Linux; CPU transfer
-  is the validated path.
+  path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF` and `TEXTURE_FORMAT_NV12`;
+  when both are present the decoder tries VA-API → DRM PRIME → one
+  multi-planar Vulkan NV12 image with the real DRM format modifier and
+  explicit per-plane layouts. Queue-family ownership is transferred with
+  acquire/release barriers and the decoded frame stays leased until the
+  release submission completes. When a feature is absent, the planes span
+  multiple DMA-BUF objects, or the layout is not NV12, the frame is transferred
+  to CPU memory. Startup logs name the exact missing feature, mapping error or
+  import failure. DMA-BUF import is unverified on Deck hardware, so it is off
+  by default on Linux; CPU transfer is the validated path.
 * The pure-Rust VA-API option (`cros-codecs`) holds decoded frames until its
   reference buffer fills (up to ~4 frames, ~67 ms at 1080p60), so switching
   needs a patched low-latency output path and validation on real Deck hardware.
