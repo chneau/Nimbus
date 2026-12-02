@@ -1,4 +1,5 @@
 mod audio_out;
+mod diagnostics;
 mod gamepad;
 mod pipeline;
 mod render;
@@ -41,14 +42,6 @@ fn set_deck_scale() {
             std::env::set_var("WINIT_X11_SCALE_FACTOR", "1");
         }
     }
-}
-
-fn init_logging() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn,str0m=warn,is=warn")
-    });
-    tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
 fn egui_key(key: &Key) -> Option<egui::Key> {
@@ -156,12 +149,25 @@ impl Shell {
                     struct QuitOnExit(EventLoopProxy<AppEvent>);
                     impl Drop for QuitOnExit {
                         fn drop(&mut self) {
-                            let _ = self.0.send_event(AppEvent::Main(MainMsg::Quit));
+                            if self.0.send_event(AppEvent::Main(MainMsg::Quit)).is_err() {
+                                tracing::warn!("main event loop already closed");
+                            }
                         }
                     }
-                    let _quit = QuitOnExit(proxy);
-                    if let Err(e) = ui::run(init) {
-                        tracing::error!("UI thread failed: {e:#}");
+                    let _quit = QuitOnExit(proxy.clone());
+                    let outcome =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui::run(init)));
+                    let message = match outcome {
+                        Ok(Ok(())) => return,
+                        Ok(Err(e)) => format!("{e:#}"),
+                        Err(payload) => diagnostics::panic_payload(&payload),
+                    };
+                    tracing::error!("UI thread stopped: {message}");
+                    if proxy
+                        .send_event(AppEvent::Main(MainMsg::Fatal(message)))
+                        .is_err()
+                    {
+                        tracing::warn!("main event loop already closed");
                     }
                 })?,
         );
@@ -365,6 +371,10 @@ impl ApplicationHandler<AppEvent> for Shell {
                         self.pads.flush(&self.shared, &self.ui_tx);
                     }
                 }
+                MainMsg::Fatal(message) => {
+                    self.error = Some(anyhow::anyhow!(message));
+                    event_loop.exit();
+                }
                 MainMsg::Quit => event_loop.exit(),
             },
         }
@@ -388,14 +398,20 @@ impl ApplicationHandler<AppEvent> for Shell {
 
 fn main() -> Result<()> {
     set_deck_scale();
-    init_logging();
     let paths = Paths::new();
+    let log_path = diagnostics::init_logging(&paths);
+    diagnostics::install_panic_hook(&paths);
     let settings = Settings::load(&paths.settings());
-    tracing::info!("starting Nimbus");
+    tracing::info!(log = %log_path.display(), "starting Nimbus");
 
-    let event_loop = EventLoop::<AppEvent>::with_user_event()
-        .build()
-        .context("create event loop")?;
+    let event_loop = match EventLoop::<AppEvent>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(e) => {
+            let error = anyhow::Error::new(e).context("create event loop");
+            diagnostics::report_fatal(&format!("{error:#}"), &paths);
+            return Err(error);
+        }
+    };
     let (ui_tx, ui_rx) = unbounded::<UiMsg>();
     let mut shell = Shell {
         shared: Arc::new(Shared::new(settings.deadzone)),
@@ -411,13 +427,25 @@ fn main() -> Result<()> {
         pointer: egui::Pos2::ZERO,
         error: None,
     };
-    event_loop.run_app(&mut shell)?;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        event_loop.run_app(&mut shell)
+    }));
+    if let Err(payload) = outcome {
+        shell.error = Some(anyhow::anyhow!(diagnostics::panic_payload(&payload)));
+    }
     if let Some(t) = shell.ui_thread.take() {
-        let _ = shell.ui_tx.send(UiMsg::Quit);
-        let _ = t.join();
+        if shell.ui_tx.send(UiMsg::Quit).is_err() {
+            tracing::warn!("UI channel already closed");
+        }
+        if t.join().is_err() {
+            tracing::error!("UI thread panicked");
+        }
     }
     match shell.error.take() {
-        Some(e) => Err(e),
+        Some(e) => {
+            diagnostics::report_fatal(&format!("{e:#}"), &shell.paths);
+            Err(e)
+        }
         None => Ok(()),
     }
 }

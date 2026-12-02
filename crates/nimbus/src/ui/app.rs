@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -108,6 +109,7 @@ pub enum Backend {
     StreamProgress(u64, SessionProgress),
     StreamStarted(u64, Result<StreamSession, StreamFailure>),
     AuthExpired(u64),
+    Diagnostics(Result<PathBuf, String>),
 }
 
 #[derive(Clone)]
@@ -224,6 +226,8 @@ pub struct ActiveStream {
     pub present_wait_ms: f32,
     pub surface_wait_ms: f32,
     stats_ticks: u64,
+    stats_at: Instant,
+    last_stats_log: Instant,
     pub first_frame: Option<Instant>,
     pub server_video_size: Option<(u32, u32)>,
     pub title_info: Option<String>,
@@ -674,8 +678,14 @@ impl App {
         let (video_tx, video_rx) = bounded(4);
         let (audio_tx, audio_rx) = bounded(64);
         let (events_tx, events_rx) = unbounded();
-        let video = VideoPipeline::spawn(video_rx, self.shared.clone(), self.frame_notify.clone());
-        let audio = AudioPipeline::spawn(audio_rx, self.settings.audio_buffer_ms);
+        let video = VideoPipeline::spawn(
+            video_rx,
+            self.shared.clone(),
+            self.frame_notify.clone(),
+            events_tx.clone(),
+        );
+        let audio =
+            AudioPipeline::spawn(audio_rx, self.settings.audio_buffer_ms, events_tx.clone());
         let sinks = StreamSinks {
             video: video_tx,
             audio: audio_tx,
@@ -818,6 +828,8 @@ impl App {
             present_wait_ms: 0.0,
             surface_wait_ms: 0.0,
             stats_ticks: 0,
+            stats_at: Instant::now(),
+            last_stats_log: Instant::now(),
             first_frame: None,
             server_video_size: None,
             title_info: None,
@@ -1195,7 +1207,10 @@ impl App {
     }
 
     pub fn save_settings(&mut self) {
-        self.settings.save(&self.paths.settings());
+        if let Err(e) = self.settings.save(&self.paths.settings()) {
+            tracing::error!("cannot save settings: {e}");
+            self.toast("Could not save settings. Check disk space and permissions.");
+        }
         self.shared.set_deadzone(self.settings.deadzone);
         self.shared.set_dedup(self.settings.dedup);
         self.shared.set_present_fps(self.settings.present_fps);
@@ -1210,6 +1225,25 @@ impl App {
                 .handle
                 .send(Command::SetPlayout(self.settings.playout_ms));
         }
+    }
+
+    pub fn export_diagnostics(&mut self) {
+        let paths = self.paths.clone();
+        let settings = self.settings.clone();
+        let renderer = self.renderer_info.clone();
+        let pads = self.gamepads.clone();
+        let tx = self.backend_tx.clone();
+        let wake = self.images.waker();
+        self.rt.spawn_blocking(move || {
+            let result = crate::diagnostics::export_bundle(&paths, &settings, &renderer, &pads)
+                .map_err(|e| e.to_string());
+            if tx.send(Backend::Diagnostics(result)).is_err() {
+                tracing::warn!("diagnostics result dropped");
+            }
+            if wake.try_send(()).is_err() {
+                tracing::warn!("diagnostics wake dropped");
+            }
+        });
     }
 
     pub fn on_nav(&mut self, nav: NavAction) -> bool {
@@ -1332,11 +1366,6 @@ impl App {
                 if epoch != self.backend_epoch {
                     return;
                 }
-                for g in &lib.games {
-                    if let Some(url) = &g.image {
-                        self.images.prefetch(url);
-                    }
-                }
                 self.cloud = Load::Loaded(lib);
             }
             Backend::Cloud(epoch, Ok(None)) => {
@@ -1351,6 +1380,13 @@ impl App {
                     self.cloud = Load::Failed(e);
                 }
             }
+            Backend::Diagnostics(result) => match result {
+                Ok(path) => self.toast(format!("Diagnostics exported to {}", path.display())),
+                Err(e) => {
+                    tracing::warn!("diagnostics export failed: {e}");
+                    self.toast(format!("Could not export diagnostics: {e}"));
+                }
+            },
             Backend::AuthExpired(epoch) => {
                 if epoch != self.backend_epoch {
                     return;
@@ -1414,11 +1450,15 @@ impl App {
         let Some(s) = self.stream.as_mut() else {
             return;
         };
-        if let Some(v) = &s.video {
-            s.decode = v.stats.lock().clone();
-        }
-        if let Some(a) = &s.audio {
-            s.audio_stats = a.stats();
+        let now = Instant::now();
+        if now.duration_since(s.stats_at) >= Duration::from_millis(250) {
+            s.stats_at = now;
+            if let Some(v) = &s.video {
+                s.decode = v.stats.lock().clone();
+            }
+            if let Some(a) = &s.audio {
+                s.audio_stats = a.stats();
+            }
         }
         while let Ok(ev) = s.events.try_recv() {
             match ev {
@@ -1445,21 +1485,28 @@ impl App {
                 StreamEvent::Stats(n) => {
                     s.net = n;
                     s.stats_ticks += 1;
-                    tracing::debug!(
-                        presented_fps = s.fps,
-                        stream_fps = format!("{:.1}", s.decode.stream_fps),
-                        source_fps = format!("{:.1}", s.decode.source_fps),
-                        target_fps = s.decode.target_fps,
-                        distance_p50 = format!("{:.2}", s.decode.distance_p50),
-                        distance_p95 = format!("{:.2}", s.decode.distance_p95),
-                        duplicate_threshold = format!("{:.2}", s.decode.duplicate_threshold),
-                        "duplicate cadence"
-                    );
-                    if s.stats_ticks % 5 == 0 {
+                    if s.last_stats_log.elapsed() >= Duration::from_secs(30) {
+                        s.last_stats_log = Instant::now();
                         tracing::info!(
                             presented_fps = s.fps,
                             stream_fps = format!("{:.0}", s.decode.stream_fps),
-                            source_fps = format!("{:.0}", s.decode.source_fps),
+                            latency_ms = format!("{:.1}", s.latency_ms),
+                            queue_ms = format!("{:.1}", s.queue_ms),
+                            decode_ms = format!("{:.1}", s.decode.decode_ms_avg),
+                            render_ms = format!("{:.1}", s.render_ms),
+                            mbps = format!("{:.1}", s.net.video_kbps / 1000.0),
+                            decoded = s.decode.decoded_frames,
+                            skipped = s.decode.skipped_frames,
+                            duplicates = format!("{:.0}%", s.decode.duplicate_ratio * 100.0),
+                            zero_copy = s.decode.zero_copy,
+                            "stream stats"
+                        );
+                    }
+                    if s.stats_ticks % 5 == 0 {
+                        tracing::debug!(
+                            presented_fps = s.fps,
+                            stream_fps = format!("{:.1}", s.decode.stream_fps),
+                            source_fps = format!("{:.1}", s.decode.source_fps),
                             target_fps = s.decode.target_fps,
                             latency_ms = format!("{:.1}", s.latency_ms),
                             queue_ms = format!("{:.1}", s.queue_ms),

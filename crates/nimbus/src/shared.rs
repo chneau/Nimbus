@@ -61,6 +61,7 @@ pub enum MainMsg {
     TextInput(bool),
     ShowCursor(bool),
     PressNexus,
+    Fatal(String),
     Quit,
 }
 
@@ -121,8 +122,12 @@ impl Shared {
         self.present_fps.store(v, Ordering::Relaxed);
     }
 
+    pub fn menu_open(&self) -> bool {
+        self.menu_open.load(Ordering::Relaxed)
+    }
+
     pub fn game_input(&self) -> Option<StreamHandle> {
-        if self.menu_open.load(Ordering::Relaxed) {
+        if self.menu_open() {
             return None;
         }
         self.stream.lock().clone()

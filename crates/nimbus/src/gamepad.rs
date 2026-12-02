@@ -126,7 +126,11 @@ fn send_pad(proxy: &EventLoopProxy<AppEvent>, at: Instant, kind: PadEventKind) -
 }
 
 fn reader(proxy: EventLoopProxy<AppEvent>) {
-    let mut gilrs = match GilrsBuilder::new().with_default_filters(false).build() {
+    let mut gilrs = match GilrsBuilder::new()
+        .with_default_filters(false)
+        .with_force_feedback(false)
+        .build()
+    {
         Ok(g) => g,
         Err(e) => {
             tracing::warn!("controllers unavailable: {e}");

@@ -54,7 +54,7 @@ pub enum Matrix {
     Bt709,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Plane {
     pub offset: usize,
     pub stride: usize,
@@ -65,7 +65,8 @@ pub struct Plane {
 pub struct CpuImage {
     pub layout: PixelLayout,
     pub data: Vec<u8>,
-    pub planes: Vec<Plane>,
+    planes: [Plane; 3],
+    plane_count: usize,
     pool: Option<BufferPool>,
 }
 
@@ -73,15 +74,21 @@ impl CpuImage {
     pub fn new(
         layout: PixelLayout,
         data: Vec<u8>,
-        planes: Vec<Plane>,
+        planes: [Plane; 3],
+        plane_count: usize,
         pool: Option<BufferPool>,
     ) -> Self {
         Self {
             layout,
             data,
             planes,
+            plane_count,
             pool,
         }
+    }
+
+    pub fn planes(&self) -> &[Plane] {
+        &self.planes[..self.plane_count]
     }
 
     pub fn plane(&self, i: usize) -> &[u8] {
@@ -119,13 +126,21 @@ pub struct DmaBufPlane {
 #[cfg(target_os = "linux")]
 pub struct DmaBufImage {
     pub layout: PixelLayout,
-    pub planes: Vec<DmaBufPlane>,
+    pub planes: [Option<DmaBufPlane>; 3],
 }
 
 #[cfg(target_os = "linux")]
 impl DmaBufImage {
+    pub fn planes(&self) -> impl Iterator<Item = &DmaBufPlane> {
+        self.planes.iter().flatten()
+    }
+
+    pub fn plane_count(&self) -> usize {
+        self.planes.iter().flatten().count()
+    }
+
     pub fn fingerprint(&self) -> Option<FrameSignature> {
-        let plane = self.planes.first()?;
+        let plane = self.planes().next()?;
         let page = 4096usize;
         let offset = plane.offset as usize;
         let base = offset & !(page - 1);
@@ -245,7 +260,7 @@ impl VideoFrame {
     pub fn fingerprint(&self) -> Option<FrameSignature> {
         match &self.image {
             FrameImage::Cpu(c) => {
-                let plane = c.planes.first()?;
+                let plane = c.planes().first()?;
                 Some(block_means(
                     c.plane(0),
                     plane.stride,

@@ -7,7 +7,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nimbus_media::audio::{CHANNELS, OpusDecoder, SAMPLE_RATE};
 use nimbus_media::video::{FrameSignature, VideoDecoder, VideoFrame};
 use parking_lot::Mutex;
-use xcloud::stream::{Command, EncodedAudioPacket, EncodedVideoFrame};
+use xcloud::stream::{Command, EncodedAudioPacket, EncodedVideoFrame, StreamEvent};
 
 use crate::audio_out::{self, AudioOut, AudioStats};
 use crate::shared::Shared;
@@ -73,7 +73,12 @@ pub struct VideoPipeline {
 }
 
 impl VideoPipeline {
-    pub fn spawn(rx: Receiver<EncodedVideoFrame>, shared: Arc<Shared>, notify: Sender<()>) -> Self {
+    pub fn spawn(
+        rx: Receiver<EncodedVideoFrame>,
+        shared: Arc<Shared>,
+        notify: Sender<()>,
+        events: Sender<StreamEvent>,
+    ) -> Self {
         let mailbox = Arc::new(Mailbox::default());
         let stats = Arc::new(Mutex::new(DecodeStats::default()));
         let thread = {
@@ -81,7 +86,23 @@ impl VideoPipeline {
             let stats = stats.clone();
             std::thread::Builder::new()
                 .name("video-decode".into())
-                .spawn(move || video_thread(rx, shared, notify, mailbox, stats))
+                .spawn(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        video_thread(rx, shared, notify, mailbox, stats)
+                    }));
+                    if let Err(payload) = outcome {
+                        let message = crate::diagnostics::panic_payload(&payload);
+                        tracing::error!("video thread stopped: {message}");
+                        if events
+                            .send(StreamEvent::Disconnected(
+                                "The video decoder stopped unexpectedly.".into(),
+                            ))
+                            .is_err()
+                        {
+                            tracing::warn!("stream event channel already closed");
+                        }
+                    }
+                })
                 .expect("spawn video thread")
         };
         Self {
@@ -333,9 +354,11 @@ fn video_thread(
                 if replaced {
                     stats.lock().skipped_frames += 1;
                 }
-                match notify.try_send(()) {
-                    Ok(()) | Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Disconnected(_)) => break,
+                if !shared.menu_open() {
+                    match notify.try_send(()) {
+                        Ok(()) | Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => break,
+                    }
                 }
             }
             Ok(None) => {}
@@ -359,12 +382,32 @@ pub struct AudioPipeline {
 }
 
 impl AudioPipeline {
-    pub fn spawn(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32) -> Self {
+    pub fn spawn(
+        rx: Receiver<EncodedAudioPacket>,
+        buffer_ms: u32,
+        events: Sender<StreamEvent>,
+    ) -> Self {
         let stats = Arc::new(AudioStats::default());
         let thread_stats = stats.clone();
         let thread = std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || audio_thread(rx, buffer_ms, thread_stats))
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    audio_thread(rx, buffer_ms, thread_stats)
+                }));
+                if let Err(payload) = outcome {
+                    let message = crate::diagnostics::panic_payload(&payload);
+                    tracing::error!("audio thread stopped: {message}");
+                    if events
+                        .send(StreamEvent::Disconnected(
+                            "The audio decoder stopped unexpectedly.".into(),
+                        ))
+                        .is_err()
+                    {
+                        tracing::warn!("stream event channel already closed");
+                    }
+                }
+            })
             .expect("spawn audio thread");
         Self {
             thread: Some(thread),
@@ -402,6 +445,9 @@ fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32, stats: Arc<Aud
     let mut retry_at = Instant::now();
     let mut pcm = Vec::with_capacity(4096);
     while let Ok(p) = rx.recv() {
+        if muted {
+            continue;
+        }
         pcm.clear();
         if let Err(e) = dec.decode(&p.data, &mut pcm) {
             stats.decode_error();
@@ -409,9 +455,6 @@ fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32, stats: Arc<Aud
             continue;
         }
         stats.decoded();
-        if muted {
-            continue;
-        }
         if out.as_ref().is_some_and(AudioOut::failed) {
             stats.closed();
             out = None;

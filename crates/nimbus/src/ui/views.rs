@@ -664,6 +664,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
     let mut region_changed = false;
     let mut sign_out = false;
     let mut reset_settings = false;
+    let mut export_diagnostics = false;
     let focus_reset = app.request_focus_reset;
     let scroll = app.ui_scroll;
     egui::ScrollArea::vertical()
@@ -840,6 +841,16 @@ fn settings(app: &mut App, ui: &mut Ui) {
             if reset.clicked() {
                 reset_settings = true;
             }
+            let export = ui.add(egui::Button::new("Export diagnostics").min_size(vec2(260.0, 38.0)));
+            if export.has_focus() && focus_following(ui) {
+                export.scroll_to_me(None);
+            }
+            if export.clicked() {
+                export_diagnostics = true;
+            }
+            ui.label(
+                RichText::new(format!("Logs: {}", app.paths.logs().display())).color(TEXT_DIM),
+            );
             if let Ok(v) = std::env::var("NIMBUS_PLAYOUT_MS") {
                 ui.label(
                     RichText::new(format!(
@@ -877,6 +888,9 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 .color(TEXT_DIM),
             );
         });
+    if export_diagnostics {
+        app.export_diagnostics();
+    }
     if reset_settings {
         app.settings = crate::settings::Settings::default();
         app.show_stats = app.settings.show_stats;

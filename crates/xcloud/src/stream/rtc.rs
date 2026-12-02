@@ -514,11 +514,34 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         .name("xcloud-net".into())
         .spawn(move || {
             raise_thread_priority();
-            if let Err(_e) = driver.run(pending, remote) {
-                tracing::error!("network thread stopped");
-                let _ = driver.sinks.events.send(StreamEvent::Disconnected(
-                    "The streaming transport stopped.".into(),
-                ));
+            let events = driver.sinks.events.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.run(pending, remote)
+            }));
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    tracing::error!("network thread stopped");
+                    if events
+                        .send(StreamEvent::Disconnected(
+                            "The streaming transport stopped.".into(),
+                        ))
+                        .is_err()
+                    {
+                        tracing::warn!("stream event channel already closed");
+                    }
+                }
+                Err(_) => {
+                    tracing::error!("network thread panicked");
+                    if events
+                        .send(StreamEvent::Disconnected(
+                            "The streaming transport stopped.".into(),
+                        ))
+                        .is_err()
+                    {
+                        tracing::warn!("stream event channel already closed");
+                    }
+                }
             }
         })?;
     Ok((handle, join))

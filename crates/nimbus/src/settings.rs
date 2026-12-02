@@ -132,13 +132,14 @@ impl Settings {
         self
     }
 
-    pub fn save(&self, path: &Path) {
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        if let Ok(data) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(path, data);
-        }
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, data)?;
+        std::fs::rename(tmp, path)
     }
 }
 
@@ -176,5 +177,13 @@ impl Paths {
 
     pub fn account(&self) -> PathBuf {
         self.config_dir.join("account.json")
+    }
+
+    pub fn logs(&self) -> PathBuf {
+        self.config_dir.join("logs")
+    }
+
+    pub fn diagnostics(&self) -> PathBuf {
+        self.config_dir.join("diagnostics")
     }
 }

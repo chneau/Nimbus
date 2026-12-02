@@ -152,7 +152,7 @@ Debug environment variables:
 | `NIMBUS_PLAYOUT_MS=<ms>` | target playout buffer, 0 disables it (default 50) |
 | `RUST_LOG=info,nimbus=debug,xcloud=debug` | verbose stream, keyframe and protocol logging |
 
-Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and session IDs.
+Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and session IDs. A rotating log is written to the platform config directory under `logs/nimbus.log`; Settings → Export diagnostics writes the settings, renderer, controllers and recent log to a text bundle in `diagnostics/`. Panics are written to `logs/panic-<timestamp>.log` with the message and backtrace.
 
 ## Settings
 
@@ -230,6 +230,7 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
   controller-navigable Retry/Back screen; cancelling during connect stops the
   startup task and session. Auth expiry stops the stream, preserves the loaded
   library/tab, and resumes the same target after sign-in.
+* Settings are written atomically; a crash during save leaves the previous settings intact. A UI-thread panic stops the app with a log path and an error dialog where the desktop provides one.
 * Not implemented yet: voice chat (microphone), touch controls, native
   mouse & keyboard input for xCloud titles, multiple accounts.
 * No rumble: the controller library (gilrs) can't drive it on macOS.

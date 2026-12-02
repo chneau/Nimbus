@@ -161,11 +161,16 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
 
     'outer: loop {
         let now = Instant::now();
+        let menu_open = app.stream.as_ref().is_some_and(|s| s.menu_open);
         let mut timeout = next_repaint
             .map(|t| t.saturating_duration_since(now))
-            .unwrap_or(Duration::from_secs(1));
+            .unwrap_or(Duration::from_secs(3600));
         if app.stream.is_some() {
-            timeout = timeout.min(Duration::from_millis(20));
+            timeout = timeout.min(if menu_open {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_millis(20)
+            });
         }
 
         let mut woke = false;
@@ -251,15 +256,18 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             );
         }
 
-        if let Some(pic) = app.take_picture() {
-            renderer.upload(&pic.frame, app.settings.sharpness);
-            pending_pic = Some(pic);
-        } else if !app.is_streaming() && renderer.has_video() {
-            renderer.clear_video();
+        if !menu_open {
+            if let Some(pic) = app.take_picture() {
+                renderer.upload(&pic.frame, app.settings.sharpness);
+                pending_pic = Some(pic);
+            } else if !app.is_streaming() && renderer.has_video() {
+                renderer.clear_video();
+            }
         }
         renderer.set_sharpness(app.settings.sharpness);
 
-        let stalled = app.video_stalled(Duration::from_millis(250));
+        let paused_for_menu = app.stream.as_ref().is_some_and(|s| s.menu_open);
+        let stalled = !paused_for_menu && app.video_stalled(Duration::from_millis(250));
         let stall_due = stalled && last_stall_paint.elapsed() >= Duration::from_millis(250);
         if stall_due {
             last_stall_paint = Instant::now();

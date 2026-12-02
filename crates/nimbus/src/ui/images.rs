@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
@@ -16,13 +17,16 @@ pub struct Images {
     http: reqwest::Client,
     dir: PathBuf,
     slots: HashMap<String, Slot>,
+    order: VecDeque<String>,
     tx: Sender<(String, Option<egui::ColorImage>)>,
     rx: Receiver<(String, Option<egui::ColorImage>)>,
     wake: Sender<()>,
     limit: Arc<tokio::sync::Semaphore>,
+    writes: Arc<AtomicUsize>,
 }
 
 const MAX_SIDE: u32 = 360;
+const MAX_SLOTS: usize = 64;
 
 fn cache_name(url: &str) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -52,15 +56,38 @@ impl Images {
         wake: Sender<()>,
     ) -> Self {
         let (tx, rx) = unbounded();
+        let prune_dir = dir.clone();
+        rt.spawn_blocking(move || crate::diagnostics::prune_image_cache(&prune_dir));
         Self {
             rt,
             http,
             dir,
             slots: HashMap::new(),
+            order: VecDeque::new(),
             tx,
             rx,
             wake,
             limit: Arc::new(tokio::sync::Semaphore::new(6)),
+            writes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn touch(&mut self, url: &str) {
+        if self.order.back().is_some_and(|u| u == url) {
+            return;
+        }
+        if let Some(i) = self.order.iter().position(|u| u == url) {
+            self.order.remove(i);
+        }
+        self.order.push_back(url.to_owned());
+    }
+
+    fn evict(&mut self) {
+        while self.slots.len() > MAX_SLOTS {
+            let Some(url) = self.order.pop_front() else {
+                break;
+            };
+            self.slots.remove(&url);
         }
     }
 
@@ -73,12 +100,16 @@ impl Images {
             return;
         }
         self.slots.insert(url.to_owned(), Slot::Loading);
+        self.touch(url);
+        self.evict();
         let url = url.to_owned();
         let http = self.http.clone();
         let tx = self.tx.clone();
         let wake = self.wake.clone();
+        let dir = self.dir.clone();
         let path = self.dir.join(cache_name(&url));
         let limit = self.limit.clone();
+        let writes = self.writes.clone();
         self.rt.spawn(async move {
             let _permit = limit.acquire().await;
             let bytes = match tokio::fs::read(&path).await {
@@ -90,10 +121,17 @@ impl Images {
                     }
                     .await;
                     if let Some(b) = &fetched {
-                        if let Some(dir) = path.parent() {
-                            let _ = tokio::fs::create_dir_all(dir).await;
+                        if let Some(parent) = path.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
                         }
-                        let _ = tokio::fs::write(&path, b).await;
+                        if tokio::fs::write(&path, b).await.is_ok()
+                            && writes.fetch_add(1, Ordering::Relaxed).is_multiple_of(32)
+                        {
+                            let dir = dir.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::diagnostics::prune_image_cache(&dir)
+                            });
+                        }
                     }
                     fetched
                 }
@@ -111,23 +149,35 @@ impl Images {
     }
 
     pub fn get(&mut self, url: &str) -> Option<egui::TextureId> {
-        match self.slots.get(url) {
+        let id = match self.slots.get(url) {
             Some(Slot::Ready(t)) => Some(t.id()),
             Some(_) => None,
             None => {
                 self.prefetch(url);
                 None
             }
+        };
+        if id.is_some() {
+            self.touch(url);
         }
+        id
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((url, img)) = self.rx.try_recv() {
+            if !self.slots.contains_key(&url) {
+                continue;
+            }
             let slot = match img {
                 Some(img) => Slot::Ready(ctx.load_texture(&url, img, egui::TextureOptions::LINEAR)),
                 None => Slot::Failed,
             };
-            self.slots.insert(url, slot);
+            let ready = matches!(slot, Slot::Ready(_));
+            self.slots.insert(url.clone(), slot);
+            if ready {
+                self.touch(&url);
+            }
+            self.evict();
         }
     }
 }

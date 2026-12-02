@@ -300,7 +300,7 @@ impl VideoDecoder {
             let f = &*src;
             let width = f.width as u32;
             let height = f.height as u32;
-            let mut planes = Vec::with_capacity(count as usize);
+            let mut planes: [Option<DmaBufPlane>; 3] = [None, None, None];
             for (i, plane) in layer.planes.iter().take(count as usize).enumerate() {
                 let plane = *plane;
                 if plane.object_index < 0 || plane.object_index >= (*desc).nb_objects {
@@ -320,7 +320,7 @@ impl VideoDecoder {
                 } else {
                     (width.div_ceil(2), height.div_ceil(2))
                 };
-                planes.push(DmaBufPlane {
+                planes[i] = Some(DmaBufPlane {
                     fd: OwnedFd::from_raw_fd(fd),
                     offset: plane.offset as u64,
                     stride: plane.pitch as u64,
@@ -402,30 +402,29 @@ impl VideoDecoder {
 
             let chroma_h = height.div_ceil(2);
             let chroma_w = width.div_ceil(2);
-            let plane_dims: Vec<(u32, u32)> = match layout {
-                PixelLayout::Nv12 => vec![(width, height), (chroma_w, chroma_h)],
-                PixelLayout::Yuv420p => {
-                    vec![(width, height), (chroma_w, chroma_h), (chroma_w, chroma_h)]
-                }
+            let (plane_dims, plane_count) = match layout {
+                PixelLayout::Nv12 => ([(width, height), (chroma_w, chroma_h), (0, 0)], 2usize),
+                PixelLayout::Yuv420p => (
+                    [(width, height), (chroma_w, chroma_h), (chroma_w, chroma_h)],
+                    3usize,
+                ),
             };
-            let total: usize = plane_dims
-                .iter()
-                .enumerate()
-                .map(|(i, (_, h))| f.linesize[i].unsigned_abs() as usize * *h as usize)
+            let total: usize = (0..plane_count)
+                .map(|i| f.linesize[i].unsigned_abs() as usize * plane_dims[i].1 as usize)
                 .sum();
             let mut data = self.pool.get(total);
-            let mut planes = Vec::with_capacity(plane_dims.len());
-            for (i, (pw, ph)) in plane_dims.iter().enumerate() {
+            let mut planes = [Plane::default(); 3];
+            for (i, (pw, ph)) in plane_dims.iter().take(plane_count).enumerate() {
                 let stride = f.linesize[i] as usize;
                 let len = stride * *ph as usize;
                 let offset = data.len();
                 data.extend_from_slice(std::slice::from_raw_parts(f.data[i], len));
-                planes.push(Plane {
+                planes[i] = Plane {
                     offset,
                     stride,
                     width: *pw,
                     height: *ph,
-                });
+                };
             }
 
             Ok(VideoFrame {
@@ -438,6 +437,7 @@ impl VideoDecoder {
                     layout,
                     data,
                     planes,
+                    plane_count,
                     Some(self.pool.clone()),
                 )),
             })

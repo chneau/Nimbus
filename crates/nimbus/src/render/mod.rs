@@ -8,7 +8,7 @@ use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame}
 use crate::settings::PresentPref;
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct VideoParams {
     texel: [f32; 2],
     sharpness: f32,
@@ -462,8 +462,8 @@ impl Renderer {
         let Some(hal_device) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
             return false;
         };
-        let mut textures = Vec::with_capacity(img.planes.len());
-        for (i, plane) in img.planes.iter().enumerate() {
+        let mut textures = Vec::with_capacity(img.plane_count());
+        for (i, plane) in img.planes().enumerate() {
             let format = match (img.layout, i) {
                 (PixelLayout::Nv12, 1) => wgpu::TextureFormat::Rg8Unorm,
                 _ => wgpu::TextureFormat::R8Unorm,
@@ -534,9 +534,12 @@ impl Renderer {
             textures.push(texture);
         }
         let bind_group = self.bind_group(&textures);
+        let Some(first) = img.planes().next() else {
+            return false;
+        };
         self.video = Some(VideoTextures {
-            width: img.planes[0].width,
-            height: img.planes[0].height,
+            width: first.width,
+            height: first.height,
             layout: img.layout,
             zero_copy: true,
             planes: textures,
@@ -570,7 +573,7 @@ impl Renderer {
                 view_formats: &[],
             })
         };
-        let p = &img.planes;
+        let p = img.planes();
         let planes: Vec<wgpu::Texture> = match img.layout {
             PixelLayout::Nv12 => vec![
                 make(p[0].width, p[0].height, wgpu::TextureFormat::R8Unorm, "Y"),
@@ -598,7 +601,7 @@ impl Renderer {
         self.ensure_cpu_textures(img, width, height);
         let Some(v) = &self.video else { return };
         for (i, tex) in v.planes.iter().enumerate() {
-            let p = img.planes[i];
+            let p = img.planes()[i];
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: tex,
@@ -713,7 +716,7 @@ impl Renderer {
                 }
             }
         }
-        self.video_params = VideoParams {
+        let params = VideoParams {
             texel: [1.0 / frame.width as f32, 1.0 / frame.height as f32],
             sharpness,
             layout: match frame.layout() {
@@ -727,8 +730,11 @@ impl Renderer {
             },
             _pad: [0; 2],
         };
-        self.queue
-            .write_buffer(&self.params, 0, bytemuck::bytes_of(&self.video_params));
+        if params != self.video_params {
+            self.video_params = params;
+            self.queue
+                .write_buffer(&self.params, 0, bytemuck::bytes_of(&self.video_params));
+        }
     }
 
     pub fn set_sharpness(&mut self, sharpness: f32) {

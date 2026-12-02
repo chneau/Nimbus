@@ -85,14 +85,14 @@ impl PixelBuffer {
         unsafe {
             CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
         }
-        let mut planes = Vec::with_capacity(2);
+        let mut planes = [Plane::default(); 3];
         let total: usize = (0..2)
             .map(|i| {
                 CVPixelBufferGetBytesPerRowOfPlane(pb, i) * CVPixelBufferGetHeightOfPlane(pb, i)
             })
             .sum();
         let mut data = pool.get(total);
-        for i in 0..2 {
+        for (i, plane) in planes.iter_mut().enumerate().take(2) {
             let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
             let height = CVPixelBufferGetHeightOfPlane(pb, i);
             let width = CVPixelBufferGetWidthOfPlane(pb, i);
@@ -103,17 +103,17 @@ impl PixelBuffer {
                     std::slice::from_raw_parts(base, stride * height)
                 });
             }
-            planes.push(Plane {
+            *plane = Plane {
                 offset,
                 stride,
                 width: width as u32,
                 height: height as u32,
-            });
+            };
         }
         unsafe {
             CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
         }
-        super::CpuImage::new(PixelLayout::Nv12, data, planes, Some(pool.clone()))
+        super::CpuImage::new(PixelLayout::Nv12, data, planes, 2, Some(pool.clone()))
     }
 }
 
