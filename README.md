@@ -97,7 +97,7 @@ Plain `cargo …` commands work too inside a mise-activated shell.
 
 This fork also ships **prebuilt Deck binaries**: grab
 `nimbus-linux-x86_64.tar.gz` from
-[Releases](https://github.com/chneau/Nimbus/releases), or build the same
+[Releases](https://github.com/chneau/nimbus/releases), or build the same
 artifact with `mise run deck:build`.
 
 ### One-line installer
@@ -105,7 +105,7 @@ artifact with `mise run deck:build`.
 Close Steam first, then run:
 
 ```sh
-curl -fsSL https://cdn.jsdelivr.net/gh/chneau/Nimbus@main/scripts/install-deck.sh | bash
+curl -fsSL https://cdn.jsdelivr.net/gh/chneau/nimbus@main/scripts/install-deck.sh | bash
 ```
 
 It installs `~/Applications/nimbus`, the icon and desktop entry, verifies the

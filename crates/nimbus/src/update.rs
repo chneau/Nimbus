@@ -16,7 +16,7 @@ pub const BUILD_COMMIT: &str = match option_env!("NIMBUS_BUILD_COMMIT") {
     None => "unknown",
 };
 
-const RELEASES_URL: &str = "https://api.github.com/repos/chneau/Nimbus/releases?per_page=30";
+const RELEASES_URL: &str = "https://api.github.com/repos/chneau/nimbus/releases?per_page=30";
 const TARBALL_NAME: &str = "nimbus-linux-x86_64.tar.gz";
 const CHECKSUMS_NAME: &str = "SHA256SUMS";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);

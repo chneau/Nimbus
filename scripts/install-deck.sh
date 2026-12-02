@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="chneau/Nimbus"
+REPO="chneau/nimbus"
 ASSET="nimbus-linux-x86_64.tar.gz"
 VERSION=""
 PREFIX="${HOME}/Applications"
@@ -96,7 +96,7 @@ ensure_steam_stopped() {
 error: Steam is running. Writing shortcuts.vdf while Steam is open can be
 overwritten when Steam exits. Close Steam and run the installer again, or use:
 
-  curl -fsSL https://raw.githubusercontent.com/chneau/Nimbus/main/scripts/install-deck.sh | bash -s -- --stop-steam
+  curl -fsSL https://cdn.jsdelivr.net/gh/chneau/nimbus@main/scripts/install-deck.sh | bash -s -- --stop-steam
 MSG
         exit 1
     fi
