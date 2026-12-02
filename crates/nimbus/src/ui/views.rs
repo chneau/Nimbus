@@ -10,7 +10,7 @@ use xcloud::stream::CodecPreference;
 use super::app::{App, Load, LoginState, Screen, StreamTarget, Tab};
 use super::images::Images;
 use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM};
-use crate::settings::{PresentPref, Preset};
+use crate::settings::{PresentPref, Preset, Upscaling};
 use crate::shared::MainMsg;
 use crate::update::{self, UpdateState};
 
@@ -734,7 +734,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             let s = &mut app.settings;
             ui.add_space(14.0);
             section_title(ui, "Video");
-            ui.label(RichText::new("Presentation, playout, dedup, forced FPS and sharpening apply immediately. Fullscreen-on-connect applies next stream.").color(TEXT_DIM));
+            ui.label(RichText::new("Presentation, playout, dedup, forced FPS, upscaling and sharpening apply immediately. Fullscreen-on-connect applies next stream.").color(TEXT_DIM));
             let presets: Vec<(Preset, &str)> =
                 Preset::ALL.iter().map(|p| (*p, p.label())).collect();
             let mut preset = s.preset;
@@ -770,6 +770,17 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 &mut s.present_fps,
                 &[(0, "Off"), (24, "24"), (30, "30"), (40, "40"), (60, "60")],
             );
+            let upscalers: Vec<(Upscaling, &str)> =
+                Upscaling::ALL.iter().map(|u| (*u, u.label())).collect();
+            changed |= choice(ui, "Upscaling", &mut s.upscaling, &upscalers);
+            if s.upscaling == Upscaling::Fsr {
+                ui.label(
+                    RichText::new(
+                        "EASU upscales when the stream is smaller than the display; RCAS uses the sharpening strength.",
+                    )
+                    .color(TEXT_DIM),
+                );
+            }
             let mut sharp = (s.sharpness * 100.0).round() as u32;
             if choice(
                 ui,

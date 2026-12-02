@@ -33,6 +33,47 @@ fn luma(uv: vec2<f32>) -> f32 {
     return textureSampleLevel(tex_y, samp, uv, 0.0).r;
 }
 
+fn chroma(uv: vec2<f32>) -> vec2<f32> {
+    if (p.plane_layout == 0u) {
+        return textureSampleLevel(tex_u, samp, uv, 0.0).rg;
+    }
+    return vec2<f32>(
+        textureSampleLevel(tex_u, samp, uv, 0.0).r,
+        textureSampleLevel(tex_v, samp, uv, 0.0).r,
+    );
+}
+
+fn to_rgb(y: f32, cb: f32, cr: f32) -> vec3<f32> {
+    var yy: f32;
+    var u: f32;
+    var v: f32;
+    if (p.full_range == 1u) {
+        yy = y;
+        u = cb - 0.5;
+        v = cr - 0.5;
+    } else {
+        yy = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        u = (cb - 128.0 / 255.0) * (255.0 / 224.0);
+        v = (cr - 128.0 / 255.0) * (255.0 / 224.0);
+    }
+
+    var rgb: vec3<f32>;
+    if (p.matrix == 1u) {
+        rgb = vec3<f32>(
+            yy + 1.5748 * v,
+            yy - 0.18733 * u - 0.46813 * v,
+            yy + 1.8556 * u,
+        );
+    } else {
+        rgb = vec3<f32>(
+            yy + 1.402 * v,
+            yy - 0.344136 * u - 0.714136 * v,
+            yy + 1.772 * u,
+        );
+    }
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var y = luma(in.uv);
@@ -50,41 +91,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         y = clamp((y + (n + s + e + w) * wgt) / (1.0 + 4.0 * wgt), 0.0, 1.0);
     }
 
-    var cb: f32;
-    var cr: f32;
-    if (p.plane_layout == 0u) {
-        let c = textureSampleLevel(tex_u, samp, in.uv, 0.0).rg;
-        cb = c.x;
-        cr = c.y;
-    } else {
-        cb = textureSampleLevel(tex_u, samp, in.uv, 0.0).r;
-        cr = textureSampleLevel(tex_v, samp, in.uv, 0.0).r;
-    }
+    let c = chroma(in.uv);
+    return vec4<f32>(to_rgb(y, c.x, c.y), 1.0);
+}
 
-    var yy: f32;
-    if (p.full_range == 1u) {
-        yy = y;
-        cb = cb - 0.5;
-        cr = cr - 0.5;
-    } else {
-        yy = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        cb = (cb - 128.0 / 255.0) * (255.0 / 224.0);
-        cr = (cr - 128.0 / 255.0) * (255.0 / 224.0);
-    }
-
-    var rgb: vec3<f32>;
-    if (p.matrix == 1u) {
-        rgb = vec3<f32>(
-            yy + 1.5748 * cr,
-            yy - 0.18733 * cb - 0.46813 * cr,
-            yy + 1.8556 * cb,
-        );
-    } else {
-        rgb = vec3<f32>(
-            yy + 1.402 * cr,
-            yy - 0.344136 * cb - 0.714136 * cr,
-            yy + 1.772 * cb,
-        );
-    }
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+// FSR source pass: YUV -> RGB at stream resolution, no CAS. RCAS runs after
+// EASU in fsr.wgsl.
+@fragment
+fn fs_yuv(in: VsOut) -> @location(0) vec4<f32> {
+    let c = chroma(in.uv);
+    return vec4<f32>(to_rgb(luma(in.uv), c.x, c.y), 1.0);
 }

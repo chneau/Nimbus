@@ -24,6 +24,23 @@ impl PresentPref {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Upscaling {
+    #[default]
+    Off,
+    Fsr,
+}
+
+impl Upscaling {
+    pub const ALL: [Upscaling; 2] = [Self::Off, Self::Fsr];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fsr => "FSR (when stream < display)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Preset {
     LowLatency,
     #[default]
@@ -50,6 +67,7 @@ pub struct Settings {
     pub max_bitrate_mbps: u32,
     pub present: PresentPref,
     pub sharpness: f32,
+    pub upscaling: Upscaling,
     pub show_stats: bool,
     pub fullscreen_on_stream: bool,
     pub start_fullscreen: bool,
@@ -73,6 +91,7 @@ impl Default for Settings {
             max_bitrate_mbps: 0,
             present: PresentPref::LowLatency,
             sharpness: 0.35,
+            upscaling: Upscaling::Off,
             show_stats: false,
             fullscreen_on_stream: true,
             start_fullscreen: false,

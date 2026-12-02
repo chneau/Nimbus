@@ -26,7 +26,7 @@ controller events (gilrs, own thread) ─► input packets (sent immediately, no
 | Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, paced playout deadlines, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
 | Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and every change/release is flushed immediately (+16 ms heartbeat); F1 reports app-event→packet latency plus coalesced/dropped counters |
 | Packet loss | frozen until a keyframe arrives | same freeze-until-keyframe behaviour (PLI + control message), but resumes after 700 ms if the encoder uses intra refresh instead |
-| Image | bilinear scaling | optional contrast-adaptive sharpening (CAS-style) on luma |
+| Image | bilinear scaling | optional FSR1-style EASU + RCAS upscaling when the stream is smaller than the display; CAS-style luma sharpening otherwise |
 | Remote play connectivity | host candidates + Teredo | host + Teredo + console direct IPs + **STUN server-reflexive** candidates |
 | macOS | — | Game Mode enabled in the app bundle (higher priority, doubled Bluetooth controller polling) |
 
@@ -166,7 +166,8 @@ Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and sessio
 | Presentation | Low latency (mailbox when available, else V-Sync with one frame in flight), V-Sync (two frames, smoothest), Immediate (lowest latency, may tear) |
 | Duplicate frames | Skip (default) presents only changed decoded frames; Present passes every decoded frame through |
 | Forced presentation FPS | Off (auto) / 24 / 30 / 40 / 60; decode continues, presentation is paced to the target |
-| Sharpening | contrast-adaptive sharpening strength |
+| Upscaling | Off, or FSR1-style EASU + RCAS when the stream is smaller than the display; applies live |
+| Sharpening | contrast-adaptive sharpening strength; RCAS strength when upscaling |
 | Market language | locale used for the catalog/API |
 | Start fullscreen | launch the window fullscreen |
 | Zero-copy DMA-BUF | next-stream toggle for VA-API → Vulkan import; CPU transfer otherwise |
@@ -184,9 +185,8 @@ counters. It shows
 `display <hz> Hz` for the current renderer target. Nimbus does not try to force a compositor mode: on a Steam Deck use
 Game Display settings to keep the panel at 60 Hz for a 30 fps source, and a
 Vulkan frame-generation layer such as LSFG-VK sees the 30 unique presents and
-can multiply them to 60/90. The Deck's display pipeline does not expose FSR1
-for this Rust/Vulkan path; keep sharpening on, or use Gamescope's FSR when
-running the Deck build under it.
+can multiply them to 60/90. Nimbus has its own optional FSR1-style EASU +
+RCAS pass; Gamescope's FSR is not required.
 
 Settings and the account token are stored in the platform config directory
 (`~/Library/Application Support/dev.nimbus.Nimbus` on macOS,
@@ -245,8 +245,8 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
   cannot be mapped, that stream is presented without suppression.
 * The Settings screen shows an active `NIMBUS_PLAYOUT_MS` override. Advanced
   options are grouped separately; zero-copy and start-fullscreen are next-stream
-  / next-launch settings, while playout, presentation, dedup, forced FPS and
-  sharpening apply live.
+  / next-launch settings, while playout, presentation, dedup, forced FPS,
+  upscaling and sharpening apply live.
 * The Steam Deck still uses FFmpeg (H.264 + VA-API only). The DMA-BUF import
   path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF`; when it is present the
   decoder tries VA-API → DRM PRIME → Vulkan, and when it is absent or a map

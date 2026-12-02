@@ -265,6 +265,7 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             }
         }
         renderer.set_sharpness(app.settings.sharpness);
+        renderer.set_upscaling(app.settings.upscaling);
 
         let paused_for_menu = app.stream.as_ref().is_some_and(|s| s.menu_open);
         let stalled = !paused_for_menu && app.video_stalled(Duration::from_millis(250));

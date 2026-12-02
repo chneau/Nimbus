@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use nimbus_media::video::DmaBufImage;
 use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
 
-use crate::settings::PresentPref;
+use crate::settings::{PresentPref, Upscaling};
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -16,6 +16,37 @@ struct VideoParams {
     full_range: u32,
     matrix: u32,
     _pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct FsrParams {
+    src: [f32; 2],
+    dst: [f32; 2],
+    sharpness: f32,
+    _pad: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct FsrPlan {
+    src: (u32, u32),
+    dst: (u32, u32),
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+struct FsrTargets {
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    _rgb: wgpu::Texture,
+    rgb_view: wgpu::TextureView,
+    _fsr: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    blit_bind_group: wgpu::BindGroup,
 }
 
 struct VideoTextures {
@@ -36,12 +67,20 @@ pub struct Renderer {
     pub adapter_name: String,
 
     pipeline: wgpu::RenderPipeline,
+    rgb_pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
+    fsr_pipeline: wgpu::ComputePipeline,
     bind_layout: wgpu::BindGroupLayout,
+    blit_bind_layout: wgpu::BindGroupLayout,
+    fsr_bind_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
+    fsr_params: wgpu::Buffer,
     dummy: wgpu::Texture,
     video: Option<VideoTextures>,
     video_params: VideoParams,
+    fsr: Option<FsrTargets>,
+    upscaling: Upscaling,
 
     egui: egui_wgpu::Renderer,
     screenshot: Option<std::path::PathBuf>,
@@ -235,6 +274,147 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let rgb_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("video rgb"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_yuv"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let fsr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fsr"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("fsr.wgsl").into()),
+        });
+        let fsr_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fsr"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let fsr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fsr"),
+            bind_group_layouts: &[Some(&fsr_bind_layout)],
+            immediate_size: 0,
+        });
+        let fsr_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fsr"),
+            layout: Some(&fsr_layout),
+            module: &fsr_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fsr blit"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("blit.wgsl").into()),
+        });
+        let blit_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fsr blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fsr blit"),
+            bind_group_layouts: &[Some(&blit_bind_layout)],
+            immediate_size: 0,
+        });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fsr blit"),
+            layout: Some(&blit_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
+                entry_point: Some("fs_blit"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -246,6 +426,12 @@ impl Renderer {
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video params"),
             size: std::mem::size_of::<VideoParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let fsr_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fsr params"),
+            size: std::mem::size_of::<FsrParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -288,9 +474,15 @@ impl Renderer {
             present_modes,
             adapter_name: format!("{} ({:?})", info.name, info.backend),
             pipeline,
+            rgb_pipeline,
+            blit_pipeline,
+            fsr_pipeline,
             bind_layout,
+            blit_bind_layout,
+            fsr_bind_layout,
             sampler,
             params,
+            fsr_params,
             dummy,
             video: None,
             video_params: VideoParams {
@@ -301,6 +493,8 @@ impl Renderer {
                 matrix: 1,
                 _pad: [0; 2],
             },
+            fsr: None,
+            upscaling: Upscaling::Off,
             #[cfg(target_os = "macos")]
             metal_cache,
             #[cfg(target_os = "macos")]
@@ -418,6 +612,7 @@ impl Renderer {
 
     pub fn clear_video(&mut self) {
         self.video = None;
+        self.fsr = None;
     }
 
     pub fn has_video(&self) -> bool {
@@ -745,6 +940,124 @@ impl Renderer {
         }
     }
 
+    pub fn set_upscaling(&mut self, upscaling: Upscaling) {
+        self.upscaling = upscaling;
+    }
+
+    fn ensure_fsr(
+        &mut self,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+    ) -> bool {
+        if let Some(f) = &self.fsr
+            && f.src_width == src_width
+            && f.src_height == src_height
+            && f.dst_width == dst_width
+            && f.dst_height == dst_height
+        {
+            return true;
+        }
+
+        let make = |label: &str, width: u32, height: u32, usage: wgpu::TextureUsages| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let rgb = make(
+            "fsr source rgb",
+            src_width,
+            src_height,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let rgb_view = rgb.create_view(&wgpu::TextureViewDescriptor::default());
+        let fsr = make(
+            "fsr output",
+            dst_width,
+            dst_height,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let fsr_view = fsr.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fsr"),
+            layout: &self.fsr_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.fsr_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&rgb_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&fsr_view),
+                },
+            ],
+        });
+        let blit_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fsr blit"),
+            layout: &self.blit_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&fsr_view),
+                },
+            ],
+        });
+        tracing::info!(
+            src_width,
+            src_height,
+            dst_width,
+            dst_height,
+            "FSR targets (re)created"
+        );
+        self.fsr = Some(FsrTargets {
+            src_width,
+            src_height,
+            dst_width,
+            dst_height,
+            _rgb: rgb,
+            rgb_view,
+            _fsr: fsr,
+            bind_group,
+            blit_bind_group,
+        });
+        true
+    }
+
+    fn write_fsr_params(&self, src: (u32, u32), dst: (u32, u32), sharpness: f32) {
+        let params = FsrParams {
+            src: [src.0 as f32, src.1 as f32],
+            dst: [dst.0 as f32, dst.1 as f32],
+            sharpness: sharpness.clamp(0.0, 1.0),
+            _pad: [0.0; 3],
+        };
+        self.queue
+            .write_buffer(&self.fsr_params, 0, bytemuck::bytes_of(&params));
+    }
+
     pub fn render(
         &mut self,
         draw_video: bool,
@@ -823,6 +1136,32 @@ impl Renderer {
         };
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let fsr_plan = if draw_video && self.upscaling == Upscaling::Fsr {
+            self.video.as_ref().and_then(|v| {
+                if v.width >= self.config.width && v.height >= self.config.height {
+                    return None;
+                }
+                let (sw, sh) = (self.config.width as f32, self.config.height as f32);
+                let scale = (sw / v.width as f32).min(sh / v.height as f32);
+                let (w, h) = (v.width as f32 * scale, v.height as f32 * scale);
+                let (x, y) = ((sw - w) / 2.0, (sh - h) / 2.0);
+                Some(FsrPlan {
+                    src: (v.width, v.height),
+                    dst: (w.round().max(1.0) as u32, h.round().max(1.0) as u32),
+                    x: x.floor(),
+                    y: y.floor(),
+                    w: w.round(),
+                    h: h.round(),
+                })
+            })
+        } else {
+            None
+        };
+        if let Some(plan) = fsr_plan {
+            self.ensure_fsr(plan.src.0, plan.src.1, plan.dst.0, plan.dst.1);
+            self.write_fsr_params(plan.src, plan.dst, self.video_params.sharpness);
+        }
+
         let primitives = egui_ctx.tessellate(output.shapes, pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
@@ -840,6 +1179,46 @@ impl Renderer {
             &primitives,
             &screen,
         );
+
+        if let Some(plan) = fsr_plan {
+            let Some(f) = &self.fsr else {
+                unreachable!("FSR targets were just created");
+            };
+            let Some(v) = &self.video else {
+                unreachable!("FSR plan requires video");
+            };
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("fsr yuv to rgb"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &f.rgb_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.rgb_pipeline);
+                pass.set_bind_group(0, &v.bind_group, &[]);
+                pass.set_viewport(0.0, 0.0, plan.src.0 as f32, plan.src.1 as f32, 0.0, 1.0);
+                pass.draw(0..3, 0..1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("fsr easu + rcas"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.fsr_pipeline);
+                pass.set_bind_group(0, &f.bind_group, &[]);
+                pass.dispatch_workgroups(plan.dst.0.div_ceil(8), plan.dst.1.div_ceil(8), 1);
+            }
+        }
 
         {
             let mut pass = encoder
@@ -863,13 +1242,25 @@ impl Renderer {
 
             if draw_video && let Some(v) = &self.video {
                 let (sw, sh) = (self.config.width as f32, self.config.height as f32);
-                let scale = (sw / v.width as f32).min(sh / v.height as f32);
-                let (w, h) = (v.width as f32 * scale, v.height as f32 * scale);
-                let (x, y) = ((sw - w) / 2.0, (sh - h) / 2.0);
-                pass.set_viewport(x.floor(), y.floor(), w.round(), h.round(), 0.0, 1.0);
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &v.bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                let mut drew_fsr = false;
+                if let Some(plan) = fsr_plan
+                    && let Some(f) = &self.fsr
+                {
+                    pass.set_viewport(plan.x, plan.y, plan.w, plan.h, 0.0, 1.0);
+                    pass.set_pipeline(&self.blit_pipeline);
+                    pass.set_bind_group(0, &f.blit_bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                    drew_fsr = true;
+                }
+                if !drew_fsr {
+                    let scale = (sw / v.width as f32).min(sh / v.height as f32);
+                    let (w, h) = (v.width as f32 * scale, v.height as f32 * scale);
+                    let (x, y) = ((sw - w) / 2.0, (sh - h) / 2.0);
+                    pass.set_viewport(x.floor(), y.floor(), w.round(), h.round(), 0.0, 1.0);
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &v.bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
                 pass.set_viewport(0.0, 0.0, sw, sh, 0.0, 1.0);
             }
 
