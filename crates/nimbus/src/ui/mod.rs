@@ -278,17 +278,6 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             );
         }
 
-        if !menu_open {
-            if let Some(pic) = app.take_picture() {
-                renderer.upload(&pic.frame, app.settings.sharpness);
-                pending_pic = Some(pic);
-            } else if !app.is_streaming() && renderer.has_video() {
-                renderer.clear_video();
-            }
-        }
-        renderer.set_sharpness(app.settings.sharpness);
-        renderer.set_upscaling(app.settings.upscaling);
-
         let paused_for_menu = app.stream.as_ref().is_some_and(|s| s.menu_open);
         let stalled = !paused_for_menu && app.video_stalled(Duration::from_millis(250));
         let stall_due = stalled && last_stall_paint.elapsed() >= Duration::from_millis(250);
@@ -392,6 +381,17 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         if focus_moved || navs_pending || keyboard_focus {
             next_repaint = Some(Instant::now());
         }
+
+        if !menu_open {
+            if let Some(pic) = app.take_picture() {
+                renderer.upload(&pic.frame, app.settings.sharpness);
+                pending_pic = Some(pic);
+            } else if !app.is_streaming() && renderer.has_video() {
+                renderer.clear_video();
+            }
+        }
+        renderer.set_sharpness(app.settings.sharpness);
+        renderer.set_upscaling(app.settings.upscaling);
 
         let ppp = output.pixels_per_point;
         let draw_video = app.is_streaming();

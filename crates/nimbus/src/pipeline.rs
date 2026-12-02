@@ -52,7 +52,16 @@ impl Mailbox {
     }
 
     fn put(&self, p: DecodedPicture) -> bool {
-        self.slot.lock().replace(p).is_some()
+        let mut slot = self.slot.lock();
+        let Some(current) = slot.as_ref() else {
+            *slot = Some(p);
+            return false;
+        };
+        if p.rtp_timestamp.wrapping_sub(current.rtp_timestamp) as i32 <= 0 {
+            return true;
+        }
+        *slot = Some(p);
+        true
     }
 }
 
