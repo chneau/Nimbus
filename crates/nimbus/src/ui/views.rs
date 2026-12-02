@@ -7,7 +7,7 @@ use egui::{
 use xcloud::device_info::Resolution;
 use xcloud::stream::CodecPreference;
 
-use super::app::{App, Load, LoginState, Screen, StreamTarget, Tab};
+use super::app::{App, DoctorAction, Load, LoginState, Screen, StreamTarget, Tab};
 use super::images::Images;
 use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM, paint_focus_ring};
 use crate::settings::{PresentPref, Preset, UI_SCALES, Upscaling};
@@ -394,12 +394,16 @@ fn home(app: &mut App, ui: &mut Ui) {
                 .wrap(),
             );
         });
+    if app.tab == Tab::Doctor && matches!(app.doctor.report, Load::NotLoaded) {
+        app.refresh_doctor();
+    }
     egui::CentralPanel::default()
         .frame(Frame::new().inner_margin(Margin::symmetric(24, 18)))
         .show(ui, |ui| match app.tab {
             Tab::Consoles => consoles(app, ui),
             Tab::Cloud => cloud(app, ui),
             Tab::Settings => settings(app, ui),
+            Tab::Doctor => doctor(app, ui),
         });
 }
 
@@ -1222,6 +1226,176 @@ fn settings(app: &mut App, ui: &mut Ui) {
     }
     if sign_out {
         app.sign_out();
+    }
+}
+
+fn doctor(app: &mut App, ui: &mut Ui) {
+    clear_settings_rows(ui);
+    let mut refresh = false;
+    let mut action = None;
+    let busy_action = app.doctor.busy;
+    let report = match &app.doctor.report {
+        Load::Loaded(report) => Some(report.clone()),
+        _ => None,
+    };
+    let scroll = app.ui_scroll;
+    let doctor_scroll = egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
+            ui.scroll_with_delta(scroll);
+            ui.horizontal(|ui| {
+                section_title(ui, "Doctor");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = ui.add_enabled(
+                        busy_action.is_none(),
+                        egui::Button::new("Rescan").min_size(vec2(140.0, 38.0)),
+                    );
+                    focus_scroll(ui, &button);
+                    if button.clicked() {
+                        refresh = true;
+                    }
+                });
+            });
+            match &app.doctor.report {
+                Load::NotLoaded | Load::Loading => {
+                    ui.horizontal(|ui| {
+                        busy(ui, app.settings.reduce_motion, 20.0);
+                        ui.label("Checking this system…");
+                    });
+                }
+                Load::Failed(error) => {
+                    ui.colored_label(Color32::from_rgb(255, 120, 120), error);
+                }
+                Load::Loaded(_) => {}
+            }
+            if let Some(note) = &app.doctor.note {
+                ui.label(RichText::new(note).color(TEXT_DIM));
+            }
+            if let Some(report) = report {
+                ui.add_space(14.0);
+                section_title(ui, "SteamOS");
+                if report.os.steamos {
+                    let version = report.os.version.as_deref().unwrap_or("unknown");
+                    let build = report.os.build.as_deref().unwrap_or("unknown");
+                    let branch = report.os.branch.as_deref().unwrap_or("unknown");
+                    let staged = report.os.update_status.as_deref() == Some("successful");
+                    ui.label(format!("Version {version} · build {build} · {branch} channel"));
+                    if staged {
+                        ui.label(RichText::new("An update is staged and waiting for a reboot.").color(ACCENT_BRIGHT));
+                        let button = ui.add_enabled(
+                            busy_action.is_none(),
+                            egui::Button::new("Reboot to activate update").min_size(vec2(280.0, 38.0)),
+                        );
+                        focus_scroll(ui, &button);
+                        if button.clicked() {
+                            action = Some(DoctorAction::Reboot);
+                        }
+                        ui.label(RichText::new("Save your game before rebooting.").color(TEXT_DIM));
+                    } else if branch == "preview" {
+                        let button = ui.add_enabled(
+                            busy_action.is_none(),
+                            egui::Button::new("Install latest preview").min_size(vec2(260.0, 38.0)),
+                        );
+                        focus_scroll(ui, &button);
+                        if button.clicked() {
+                            action = Some(DoctorAction::Preview);
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Downloads the current preview and stages it for the next reboot. Large download.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    } else {
+                        let button = ui.add_enabled(
+                            busy_action.is_none(),
+                            egui::Button::new("Switch to Preview and update")
+                                .min_size(vec2(300.0, 38.0)),
+                        );
+                        focus_scroll(ui, &button);
+                        if button.clicked() {
+                            action = Some(DoctorAction::Preview);
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Preview carries newer GPU/VCN firmware. This downloads the update and asks for a reboot.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    }
+                } else {
+                    ui.label(RichText::new("SteamOS-only actions are unavailable on this platform.").color(TEXT_DIM));
+                }
+                ui.add_space(14.0);
+                section_title(ui, "Wi-Fi background scans");
+                if let Some(error) = &report.wifi.error {
+                    ui.label(RichText::new(error).color(TEXT_DIM));
+                } else if let (Some(device), Some(bssid)) = (&report.wifi.device, &report.wifi.bssid) {
+                    let pinned = report.wifi.pinned.as_deref();
+                    let is_current = pinned.is_some_and(|p| p.eq_ignore_ascii_case(bssid));
+                    ui.label(format!("Wi-Fi interface {device} · access point {bssid}"));
+                    if is_current {
+                        ui.label(RichText::new("Pinned to this access point. Background roaming scans are suppressed.").color(ACCENT_BRIGHT));
+                        let button = ui.add_enabled(
+                            busy_action.is_none(),
+                            egui::Button::new("Unpin Wi-Fi BSSID").min_size(vec2(240.0, 38.0)),
+                        );
+                        focus_scroll(ui, &button);
+                        if button.clicked() {
+                            action = Some(DoctorAction::UnpinWifi);
+                        }
+                    } else {
+                        let warning = if pinned.is_some() {
+                            "Pinned to another access point. Re-pin to the current one."
+                        } else {
+                            "Not pinned. Background roaming scans can freeze low-latency streams for 1–3 seconds."
+                        };
+                        ui.label(RichText::new(warning).color(Color32::from_rgb(240, 190, 60)));
+                        let button = ui.add_enabled(
+                            busy_action.is_none(),
+                            egui::Button::new("Pin Wi-Fi BSSID").min_size(vec2(240.0, 38.0)),
+                        );
+                        focus_scroll(ui, &button);
+                        if button.clicked() {
+                            action = Some(DoctorAction::PinWifi);
+                        }
+                    }
+                    ui.label(RichText::new("System changes use pkexec and may ask for authorization.").color(TEXT_DIM));
+                }
+                ui.add_space(14.0);
+                section_title(ui, "Nimbus");
+                ui.label(format!(
+                    "{} · {} · zero-copy {} · playout {} ms · FPS cap {}",
+                    app.settings.resolution.label(),
+                    app.settings.codec.label(),
+                    if app.settings.zero_copy { "on" } else { "off" },
+                    app.settings.playout_ms,
+                    if app.settings.present_fps == 0 {
+                        "off".to_owned()
+                    } else {
+                        format!("{} fps", app.settings.present_fps)
+                    },
+                ));
+                ui.label(RichText::new(format!("GPU: {}", app.renderer_info)).color(TEXT_DIM));
+            }
+        });
+    let bottom = ui
+        .max_rect()
+        .bottom()
+        .max(doctor_scroll.inner_rect.bottom());
+    mask_scroll_edges_at(
+        ui,
+        &doctor_scroll,
+        Color32::BLACK,
+        bottom,
+        settings_mask(ui, bottom, scroll_bottom_margin(ui)),
+    );
+    if refresh {
+        app.refresh_doctor();
+    }
+    if let Some(action) = action {
+        app.run_doctor_action(action);
     }
 }
 

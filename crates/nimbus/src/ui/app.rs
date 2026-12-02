@@ -15,6 +15,7 @@ use xcloud::stream::{
     Command, NetworkStats, SessionProgress, StreamConfig, StreamEvent, StreamSession, StreamSinks,
 };
 
+use crate::doctor;
 use crate::pipeline::{
     AudioPipeline, AudioStatsSnapshot, DecodeStats, DecodedPicture, VideoPipeline,
 };
@@ -61,17 +62,33 @@ pub enum Tab {
     Consoles,
     Cloud,
     Settings,
+    Doctor,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Consoles, Tab::Cloud, Tab::Settings];
+    pub const ALL: [Tab; 4] = [Tab::Consoles, Tab::Cloud, Tab::Settings, Tab::Doctor];
     pub fn label(self) -> &'static str {
         match self {
             Tab::Consoles => "My consoles",
             Tab::Cloud => "Cloud gaming",
             Tab::Settings => "Settings",
+            Tab::Doctor => "Doctor",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoctorAction {
+    PinWifi,
+    UnpinWifi,
+    Preview,
+    Reboot,
+}
+
+pub struct DoctorState {
+    pub report: Load<doctor::Report>,
+    pub busy: Option<DoctorAction>,
+    pub note: Option<String>,
 }
 
 pub enum LoginState {
@@ -113,6 +130,8 @@ pub enum Backend {
     StreamStarted(u64, Result<StreamSession, StreamFailure>),
     AuthExpired(u64),
     Diagnostics(Result<PathBuf, String>),
+    DoctorReport(Result<doctor::Report, String>),
+    DoctorAction(DoctorAction, Result<(String, doctor::Report), String>),
     UpdateChecked(Result<Option<Release>, String>),
     UpdateInstalled(Result<PathBuf, String>),
 }
@@ -272,6 +291,7 @@ pub struct App {
     pub gamepads: Vec<(u8, String)>,
     pub mock: Option<String>,
     pub update: UpdateState,
+    pub doctor: DoctorState,
     pub quit: bool,
     pub renderer_info: String,
     pub request_focus_reset: bool,
@@ -342,6 +362,11 @@ impl App {
             gamepads: Vec::new(),
             mock: std::env::var("NIMBUS_MOCK").ok(),
             update: UpdateState::Idle,
+            doctor: DoctorState {
+                report: Load::NotLoaded,
+                busy: None,
+                note: None,
+            },
             quit: false,
             renderer_info: String::new(),
             request_focus_reset: true,
@@ -353,6 +378,7 @@ impl App {
         app.tab = match std::env::var("NIMBUS_TAB").as_deref() {
             Ok("cloud") => Tab::Cloud,
             Ok("settings") => Tab::Settings,
+            Ok("doctor") => Tab::Doctor,
             _ => Tab::Consoles,
         };
         app.startup();
@@ -1338,6 +1364,49 @@ impl App {
         });
     }
 
+    pub fn refresh_doctor(&mut self) {
+        if self.doctor.busy.is_some() {
+            return;
+        }
+        self.doctor.report = Load::Loading;
+        let tx = self.backend_tx.clone();
+        let wake = self.images.waker();
+        self.rt.spawn_blocking(move || {
+            let result = doctor::scan();
+            if tx.send(Backend::DoctorReport(Ok(result))).is_err() {
+                tracing::warn!("doctor report dropped");
+            }
+            if wake.try_send(()).is_err() {
+                tracing::warn!("doctor wake dropped");
+            }
+        });
+    }
+
+    pub fn run_doctor_action(&mut self, action: DoctorAction) {
+        if self.doctor.busy.is_some() {
+            return;
+        }
+        self.doctor.busy = Some(action);
+        self.doctor.note = None;
+        let tx = self.backend_tx.clone();
+        let wake = self.images.waker();
+        self.rt.spawn_blocking(move || {
+            let result = match action {
+                DoctorAction::PinWifi => doctor::pin_wifi(),
+                DoctorAction::UnpinWifi => doctor::unpin_wifi(),
+                DoctorAction::Preview => doctor::install_preview(),
+                DoctorAction::Reboot => doctor::reboot(),
+            }
+            .map(|message| (message, doctor::scan()));
+            if tx.send(Backend::DoctorAction(action, result)).is_err() {
+                tracing::warn!("doctor action result dropped");
+            }
+            if wake.try_send(()).is_err() {
+                tracing::warn!("doctor wake dropped");
+            }
+        });
+    }
+
     pub fn export_diagnostics(&mut self) {
         let paths = self.paths.clone();
         let settings = self.settings.clone();
@@ -1495,6 +1564,21 @@ impl App {
                 if epoch == self.backend_epoch {
                     self.cloud = Load::Failed(e);
                 }
+            }
+            Backend::DoctorReport(result) => match result {
+                Ok(report) => self.doctor.report = Load::Loaded(report),
+                Err(error) => self.doctor.report = Load::Failed(error),
+            },
+            Backend::DoctorAction(action, result) => {
+                self.doctor.busy = None;
+                match result {
+                    Ok((message, report)) => {
+                        self.doctor.report = Load::Loaded(report);
+                        self.doctor.note = Some(message);
+                    }
+                    Err(error) => self.doctor.note = Some(error),
+                }
+                tracing::info!(?action, "doctor action finished");
             }
             Backend::Diagnostics(result) => match result {
                 Ok(path) => self.toast(format!("Diagnostics exported to {}", path.display())),

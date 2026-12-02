@@ -1,5 +1,6 @@
 mod audio_out;
 mod diagnostics;
+mod doctor;
 mod gamepad;
 mod pipeline;
 mod render;

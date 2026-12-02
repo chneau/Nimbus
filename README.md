@@ -44,6 +44,10 @@ depending on vsync phase. The stats overlay (F1) shows the live breakdown
   sleep, streams with Teredo / direct-IP candidates for out-of-home play.
 * **Cloud gaming**: Game Pass Ultimate (or the free-to-play offering) library
   with artwork, search, "jump back in" row, queue / wait-time display.
+* **Doctor**: checks SteamOS channel/version and Wi-Fi roaming state. On
+  SteamOS it can switch to Preview and install the staged update, and
+  on Linux it can pin the active Wi-Fi BSSID or undo it to stop background
+  roaming scans. System fixes use `pkexec` and may ask for authorization.
 * Fully **controller-driven UI**: D-pad / stick to move, A select, B back, LB/RB
   to switch tabs, Y to refresh. The right stick scrolls lists with a speed ramp;
   focus navigation scrolls the focused item back into view. Big targets, no
@@ -157,7 +161,7 @@ Debug environment variables:
 | `NIMBUS_SCREENSHOT=<png>[,<secs>]` | save a screenshot of the window after a delay |
 | `NIMBUS_MUTE=1` | never open an audio device (implied by `NIMBUS_SCREENSHOT`, so screenshots are silent) |
 | `NIMBUS_HOME=<dir>` | config/cache directory (default: platform config dir) |
-| `NIMBUS_TAB=cloud\|settings` | start on another tab |
+| `NIMBUS_TAB=cloud\|settings\|doctor` | start on another tab |
 | `NIMBUS_MOCK_BURST=<n>` | send mock video in bursts of n frames (default 1) |
 | `NIMBUS_PLAYOUT_MS=<ms>` | target playout buffer, 0 disables it (default 50) |
 | `RUST_LOG=info,nimbus=debug,xcloud=debug` | verbose stream, keyframe and protocol logging |
@@ -242,6 +246,9 @@ scripts/        build-ffmpeg.sh (Deck build), install-deck.sh, mock-media.sh, mo
   startup task and session. Auth expiry stops the stream, preserves the loaded
   library/tab, and resumes the same target after sign-in.
 * Settings are written atomically; a crash during save leaves the previous settings intact. A UI-thread panic stops the app with a log path and an error dialog where the desktop provides one.
+* Doctor system fixes (`pkexec`) require a policy agent; in Gaming Mode the
+  request may need to be approved from Desktop Mode or after entering the
+  administrator password.
 * Settings → About & updates shows the build tag and commit. Manual checks read GitHub releases for `v0.1.0-deck.N`, verify `SHA256SUMS`, and only replace `~/Applications/nimbus` after explicit confirmation; the running stream is never restarted. Arriving builds take effect at the next launch. Release notes open in the browser.
 * Not implemented yet: voice chat (microphone), touch controls, native
   mouse & keyboard input for xCloud titles, multiple accounts.
