@@ -590,7 +590,7 @@ impl App {
             playout_ms: std::env::var("NIMBUS_PLAYOUT_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(50)
+                .unwrap_or(self.settings.playout_ms)
                 .min(500),
         };
         let created: Arc<Mutex<Option<(GssvApi, SessionInfo)>>> = Arc::default();
@@ -865,6 +865,11 @@ impl App {
     pub fn save_settings(&mut self) {
         self.settings.save(&self.paths.settings());
         self.shared.set_deadzone(self.settings.deadzone);
+        if let Some(session) = self.stream.as_ref().and_then(|s| s.session.as_ref()) {
+            session
+                .handle
+                .send(Command::SetPlayout(self.settings.playout_ms));
+        }
     }
 
     pub fn on_nav(&mut self, nav: NavAction) -> bool {

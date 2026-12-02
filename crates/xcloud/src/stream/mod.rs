@@ -60,6 +60,7 @@ pub enum Command {
     FrameMetadata(FrameMetadata),
     Keys(Vec<KeyEvent>),
     RequestKeyframe,
+    SetPlayout(u32),
     DialogResult { transaction_id: String, result: u32 },
     Shutdown,
 }

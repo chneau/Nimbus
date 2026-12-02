@@ -36,6 +36,7 @@ pub struct Settings {
     pub start_fullscreen: bool,
     pub deadzone: f32,
     pub audio_buffer_ms: u32,
+    pub playout_ms: u32,
     pub locale: String,
     pub xcloud_region: Option<String>,
 }
@@ -53,6 +54,7 @@ impl Default for Settings {
             start_fullscreen: false,
             deadzone: 0.08,
             audio_buffer_ms: 40,
+            playout_ms: 50,
             locale: "en-US".into(),
             xcloud_region: None,
         }

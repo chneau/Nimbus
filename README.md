@@ -151,6 +151,7 @@ Debug environment variables:
 | Resolution | 720p (`android`), 1080p (`windows`), **1080p high bitrate** (`tizen`) device profiles |
 | H.264 profile | Main (default), High (experimental, falls back if the server doesn't offer it), Baseline |
 | Max bitrate | `b=AS` cap for slow connections; Unlimited by default |
+| Playout buffer | Off / 30 / 50 / 80 / 120 / 150 ms; `NIMBUS_PLAYOUT_MS` overrides it at stream start |
 | Presentation | Low latency (mailbox when available, else V-Sync with one frame in flight), V-Sync (two frames, smoothest), Immediate (may tear) |
 | Sharpening | contrast-adaptive sharpening strength |
 | Stick deadzone, audio buffer | |

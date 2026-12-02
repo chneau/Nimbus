@@ -644,6 +644,19 @@ fn settings(app: &mut App, ui: &mut Ui) {
             let presents: Vec<(PresentPref, &str)> =
                 PresentPref::ALL.iter().map(|p| (*p, p.label())).collect();
             changed |= choice(ui, "Presentation", &mut s.present, &presents);
+            changed |= choice(
+                ui,
+                "Playout buffer",
+                &mut s.playout_ms,
+                &[
+                    (0, "Off"),
+                    (30, "30 ms"),
+                    (50, "50 ms"),
+                    (80, "80 ms"),
+                    (120, "120 ms"),
+                    (150, "150 ms"),
+                ],
+            );
             let mut sharp = (s.sharpness * 100.0).round() as u32;
             if choice(
                 ui,
@@ -710,8 +723,10 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 .color(TEXT_DIM),
             );
             ui.label(
-                RichText::new("Changes to quality settings apply to the next stream.")
-                    .color(TEXT_DIM),
+                RichText::new(
+                    "Playout and video presentation apply immediately. Codec, resolution and bitrate apply on the next stream.",
+                )
+                .color(TEXT_DIM),
             );
         });
     if changed {
@@ -808,6 +823,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
 
     let mut action: Option<&'static str> = None;
     let mut dialog_answer = None;
+    let mut menu_playout = app.settings.playout_ms;
     let s = app.stream.as_ref().unwrap();
     if let Some(d) = &s.dialog {
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
@@ -889,6 +905,13 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             if big_button(ui, "Request keyframe").clicked() {
                                 action = Some("keyframe");
                             }
+                            ui.add_space(10.0);
+                            choice(
+                                ui,
+                                "Playout",
+                                &mut menu_playout,
+                                &[(0, "Off"), (50, "50"), (100, "100"), (150, "150")],
+                            );
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -909,6 +932,10 @@ fn streaming(app: &mut App, ui: &mut Ui) {
 
     if let Some(i) = dialog_answer {
         app.answer_dialog(i);
+    }
+    if menu_playout != app.settings.playout_ms {
+        app.settings.playout_ms = menu_playout;
+        app.save_settings();
     }
     match action {
         Some("resume") => app.toggle_menu(),

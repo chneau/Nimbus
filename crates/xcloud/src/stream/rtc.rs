@@ -245,6 +245,42 @@ impl PlayoutBuffer {
         }
     }
 
+    fn set_target(&mut self, playout_ms: u32, now: Instant) {
+        let target = Duration::from_millis(playout_ms as u64);
+        let was_enabled = self.enabled;
+        if target.is_zero() {
+            self.enabled = false;
+            self.target = Duration::ZERO;
+            self.floor = Duration::ZERO;
+            for queued in &mut self.queue {
+                queued.due = now;
+            }
+        } else {
+            let old = self.target;
+            self.enabled = true;
+            self.target = target;
+            self.floor = target;
+            self.max = PLAYOUT_MAX.max(target);
+            if target > old {
+                let shift = target - old;
+                for queued in &mut self.queue {
+                    queued.due += shift;
+                }
+            } else if old > target {
+                let shift = old - target;
+                for queued in &mut self.queue {
+                    queued.due = queued.due.checked_sub(shift).unwrap_or(now);
+                }
+            }
+            if !was_enabled {
+                self.base_ts = None;
+            }
+        }
+        self.last_adjust = now;
+        self.last_decay = now;
+        tracing::info!(buffer_ms = self.buffer_ms(), "playout target changed");
+    }
+
     fn next_due(&self) -> Option<Instant> {
         self.queue.front().map(|q| q.due)
     }
@@ -683,6 +719,10 @@ impl Driver {
                     input_changed = true;
                 }
                 Command::RequestKeyframe => self.request_keyframe(false),
+                Command::SetPlayout(ms) => {
+                    self.playout.set_target(ms, Instant::now());
+                    self.stats.buffer_ms = self.playout.buffer_ms();
+                }
                 Command::DialogResult {
                     transaction_id,
                     result,
