@@ -10,7 +10,7 @@ of wrapping the web player in Electron, every stage of the pipeline is native
 and tuned for picture quality, frame rate and latency:
 
 ```
-UDP ─► str0m (WebRTC, sans-IO) ─► H.264 frames ─► VideoToolbox (Mac) / VA-API (Deck) ─► wgpu (YUV→RGB + sharpening) ─► display
+UDP ─► str0m (WebRTC, sans-IO) ─► H.264 frames ─► VideoToolbox (Mac) / VA-API (Deck) ─► wgpu (YUV→RGB + optional FSR1 / CAS) ─► display
                      ▲                                                                                        
 controller events (gilrs, own thread) ─► input packets (sent immediately, no polling loop)
 ```
