@@ -14,6 +14,7 @@ pub enum UiMsg {
     Scroll { dx: f32, dy: f32 },
     ToggleMenu,
     ToggleStats,
+    AppResumed,
     Gamepads(Vec<(u8, String)>),
     Quit,
 }

@@ -113,10 +113,10 @@ pub(crate) fn bind_sockets(addrs: &[IpAddr]) -> Vec<BoundSocket> {
         })();
         match result {
             Ok(b) => {
-                tracing::debug!(local = %b.local, "bound UDP socket");
+                tracing::debug!("bound UDP socket");
                 out.push(b)
             }
-            Err(e) => tracing::warn!(%ip, "failed to bind UDP socket: {e}"),
+            Err(e) => tracing::warn!("failed to bind UDP socket: {e}"),
         }
     }
     out
@@ -514,12 +514,11 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         .name("xcloud-net".into())
         .spawn(move || {
             raise_thread_priority();
-            if let Err(e) = driver.run(pending, remote) {
-                tracing::error!("network thread stopped: {e}");
-                let _ = driver
-                    .sinks
-                    .events
-                    .send(StreamEvent::Disconnected(e.to_string()));
+            if let Err(_e) = driver.run(pending, remote) {
+                tracing::error!("network thread stopped");
+                let _ = driver.sinks.events.send(StreamEvent::Disconnected(
+                    "The streaming transport stopped.".into(),
+                ));
             }
         })?;
     Ok((handle, join))
@@ -554,8 +553,8 @@ impl Driver {
         for e in pending {
             self.handle_event(e);
         }
+        tracing::info!(count = remote.len(), "adding remote candidates");
         for c in remote {
-            tracing::info!(candidate = %c, "adding remote candidate");
             self.rtc.add_remote_candidate(c);
             self.drain()?;
         }
@@ -675,7 +674,7 @@ impl Driver {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(timeout),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    tracing::debug!(%local, "recv error: {e}");
+                    tracing::debug!("recv error: {e}");
                     return Ok(timeout);
                 }
             }
@@ -930,7 +929,7 @@ impl Driver {
                     if let Some(s) = sock
                         && let Err(e) = s.socket.send_to(&t.contents, t.destination)
                     {
-                        tracing::trace!(dest = %t.destination, "send failed: {e}");
+                        tracing::trace!("send failed: {e}");
                     }
                 }
                 Output::Event(e) => self.handle_event(e),
@@ -982,7 +981,7 @@ impl Driver {
                     }
                 }
                 Some(ChannelKind::Control) => {
-                    tracing::debug!(data = %String::from_utf8_lossy(&d.data), "control message");
+                    tracing::debug!(bytes = d.data.len(), "control message data");
                 }
                 _ => {}
             },
@@ -1091,7 +1090,7 @@ impl Driver {
     }
 
     fn on_message(&mut self, data: &[u8]) {
-        tracing::debug!(msg = %String::from_utf8_lossy(data), "message channel");
+        tracing::debug!(bytes = data.len(), "message channel data");
         match messages::parse_message(data) {
             Some(MessageEvent::HandshakeAck) => {
                 tracing::info!("message handshake acknowledged; starting input");

@@ -66,8 +66,6 @@ struct OAuthTokenResponse {
 #[derive(Debug, Deserialize)]
 struct OAuthErrorResponse {
     error: String,
-    #[serde(default)]
-    error_description: Option<String>,
 }
 
 pub enum DevicePoll {
@@ -246,10 +244,7 @@ impl Auth {
             "slow_down" => Ok(DevicePoll::SlowDown),
             "expired_token" => Err(Error::Auth("The login code expired, please retry.".into())),
             "authorization_declined" => Err(Error::Auth("Login was declined.".into())),
-            other => Err(Error::Auth(format!(
-                "{other}: {}",
-                err.error_description.unwrap_or_default()
-            ))),
+            other => Err(Error::Auth(format!("Microsoft sign-in failed ({other})"))),
         }
     }
 
@@ -282,8 +277,9 @@ impl Auth {
             .send()
             .await?;
         if resp.status().as_u16() == 400 {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(Error::ReauthRequired(body));
+            return Err(Error::ReauthRequired(
+                "Your Microsoft sign-in expired. Sign in again.".into(),
+            ));
         }
         let t: OAuthTokenResponse = check(resp).await?.json().await?;
         msa_from_response(t, Some(refresh_token))
@@ -397,7 +393,7 @@ fn xsts_error_message(body: &str) -> String {
         Some(2148916236) | Some(2148916237) => "This account needs adult verification (South Korea).".into(),
         Some(2148916238) => "Child accounts must be added to a Microsoft family first.".into(),
         Some(c) => format!("Xbox Live authorization failed (XErr {c})"),
-        None => format!("Xbox Live authorization failed: {body}"),
+        None => "Xbox Live authorization failed.".into(),
     }
 }
 
@@ -406,9 +402,8 @@ pub(crate) async fn check(resp: reqwest::Response) -> Result<reqwest::Response> 
     if status.is_success() {
         return Ok(resp);
     }
-    let url = resp.url().to_string();
     let body = resp.text().await.unwrap_or_default();
-    tracing::warn!(%url, status = status.as_u16(), %body, "HTTP request failed");
+    tracing::warn!(status = status.as_u16(), "HTTP request failed");
     Err(Error::Http {
         status: status.as_u16(),
         body,

@@ -380,7 +380,7 @@ impl Renderer {
         drop(data);
         buffer.unmap();
         match image::save_buffer(path, &rgba, w, h, image::ExtendedColorType::Rgba8) {
-            Ok(()) => tracing::info!(path = %path.display(), "screenshot saved"),
+            Ok(()) => tracing::info!("screenshot saved"),
             Err(e) => tracing::warn!("screenshot failed: {e}"),
         }
     }

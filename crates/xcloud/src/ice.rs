@@ -60,13 +60,13 @@ pub fn remote_candidates(
             continue;
         }
         let Some(rc) = parse_candidate_line(&c.candidate) else {
-            tracing::debug!(candidate = %c.candidate, "ignoring unparsable candidate");
+            tracing::debug!("ignoring unparsable candidate");
             continue;
         };
         if let IpAddr::V6(v6) = rc.addr.ip()
             && let Some((ip, port)) = teredo_client(v6)
         {
-            tracing::info!(%ip, port, "expanded Teredo candidate");
+            tracing::info!("expanded Teredo candidate");
             push(RemoteCandidate {
                 addr: SocketAddr::new(ip.into(), port),
                 priority: rc.priority.saturating_add(1),

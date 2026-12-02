@@ -291,6 +291,8 @@ impl ApplicationHandler<AppEvent> for Shell {
                     if self.shared.game_input().is_some() {
                         self.pads.flush(&self.shared, &self.ui_tx);
                     }
+                } else {
+                    self.ui(UiMsg::AppResumed);
                 }
                 self.ui(UiMsg::Input(UiInput::Focus(focused)));
             }
@@ -389,7 +391,7 @@ fn main() -> Result<()> {
     init_logging();
     let paths = Paths::new();
     let settings = Settings::load(&paths.settings());
-    tracing::info!(config = %paths.config_dir.display(), "starting Nimbus");
+    tracing::info!("starting Nimbus");
 
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()

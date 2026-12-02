@@ -215,6 +215,10 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
                     app.show_stats = !app.show_stats;
                     woke = true;
                 }
+                UiMsg::AppResumed => {
+                    app.on_resume();
+                    woke = true;
+                }
                 UiMsg::Gamepads(g) => {
                     app.gamepads = g;
                     woke = true;

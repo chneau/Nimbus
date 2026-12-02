@@ -186,6 +186,33 @@ fn channel(label: &str, protocol: &str) -> ChannelConfig {
     }
 }
 
+struct StopGuard {
+    api: GssvApi,
+    info: SessionInfo,
+    armed: bool,
+}
+
+impl StopGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let api = self.api.clone();
+            let info = self.info.clone();
+            handle.spawn(async move {
+                let _ = api.stop(&info).await;
+            });
+        }
+    }
+}
+
 pub async fn start_stream(
     account: Option<Arc<Account>>,
     api: GssvApi,
@@ -197,7 +224,12 @@ pub async fn start_stream(
 ) -> Result<StreamSession> {
     progress(SessionProgress::Requesting);
     let info = api.start_session(&target).await?;
-    tracing::info!(session = %info.session_id, "session created");
+    let mut stop_guard = StopGuard {
+        api: api.clone(),
+        info: info.clone(),
+        armed: true,
+    };
+    tracing::info!("session created");
     progress(SessionProgress::Created(info.clone()));
     if cancel.load(Ordering::Relaxed) {
         let _ = api.stop(&info).await;
@@ -308,7 +340,7 @@ pub async fn start_stream(
     if let Some(kbps) = cfg.max_video_kbps {
         offer_sdp = apply_video_bitrate(&offer_sdp, kbps);
     }
-    tracing::debug!(sdp = %offer_sdp, "local offer");
+    tracing::debug!(bytes = offer_sdp.len(), "local offer ready");
 
     let exchange = api.exchange_sdp(&info, &offer_sdp).await?;
     if cancel.load(Ordering::Relaxed) {
@@ -317,7 +349,7 @@ pub async fn start_stream(
     }
     let answer_sdp = exchange.sdp;
     let input_version = exchange.input_version.unwrap_or(9);
-    tracing::debug!(sdp = %answer_sdp, "remote answer");
+    tracing::debug!(bytes = answer_sdp.len(), "remote answer received");
     let answer = SdpAnswer::from_sdp_string(&answer_sdp)
         .map_err(|e| Error::Rtc(format!("bad SDP answer: {e}")))?;
     rtc.sdp_api().accept_answer(pending, answer)?;
@@ -345,7 +377,7 @@ pub async fn start_stream(
         if mapped == base {
             continue;
         }
-        tracing::info!(%mapped, %base, "public address (STUN)");
+        tracing::info!("public address discovered (STUN)");
         if let Ok(c) = Candidate::server_reflexive(mapped, base, "udp")
             && let Some(added) = rtc.add_local_candidate(c)
         {
@@ -433,6 +465,7 @@ pub async fn start_stream(
         })
     };
 
+    stop_guard.disarm();
     Ok(StreamSession {
         handle,
         info,

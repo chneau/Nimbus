@@ -181,8 +181,6 @@ struct SessionConfiguration {
 struct ExchangeResponse {
     #[serde(default)]
     exchange_response: Option<String>,
-    #[serde(default)]
-    error_details: Option<ErrorDetails>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -416,12 +414,9 @@ impl GssvApi {
         self.post(&path, body).await?;
 
         let answer: ExchangeResponse = self.poll_exchange(&path).await?;
-        let raw = answer.exchange_response.ok_or_else(|| {
-            Error::Session(format!(
-                "SDP exchange failed: {}",
-                answer.error_details.unwrap_or_default()
-            ))
-        })?;
+        let raw = answer
+            .exchange_response
+            .ok_or_else(|| Error::Session("SDP exchange failed".into()))?;
         let parsed: SdpAnswer = serde_json::from_str(&raw)?;
         tracing::info!(
             input = ?parsed.input,
@@ -454,12 +449,9 @@ impl GssvApi {
         )
         .await?;
         let resp: ExchangeResponse = self.poll_exchange(&path).await?;
-        let raw = resp.exchange_response.ok_or_else(|| {
-            Error::Session(format!(
-                "ICE exchange failed: {}",
-                resp.error_details.unwrap_or_default()
-            ))
-        })?;
+        let raw = resp
+            .exchange_response
+            .ok_or_else(|| Error::Session("ICE exchange failed".into()))?;
         Ok(serde_json::from_str(&raw)?)
     }
 
@@ -471,13 +463,15 @@ impl GssvApi {
                 Ok(None) => {}
                 Err(e) if is_transient(&e) && errors < 5 => {
                     errors += 1;
-                    tracing::warn!("retrying {path}: {e}");
+                    tracing::warn!("retrying session negotiation: {e}");
                 }
                 Err(e) => return Err(e),
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        Err(Error::Session(format!("timed out waiting for {path}")))
+        Err(Error::Session(
+            "Timed out waiting for the session negotiation".into(),
+        ))
     }
 
     pub async fn keepalive(&self, s: &SessionInfo) -> Result<KeepaliveResponse> {

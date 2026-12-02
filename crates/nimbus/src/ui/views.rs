@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
@@ -178,6 +178,13 @@ fn login(app: &mut App, ui: &mut Ui) {
                 }
                 if b.clicked() {
                     action_login = true;
+                }
+                if app.reauth_pending()
+                    && ui
+                        .add(egui::Button::new("Back").min_size(vec2(200.0, 44.0)))
+                        .clicked()
+                {
+                    action_cancel = true;
                 }
             }
         }
@@ -893,33 +900,72 @@ fn connecting(app: &mut App, ui: &mut Ui) {
     let Screen::Connecting(c) = &app.screen else {
         return;
     };
-    let mut cancel = false;
+    let mut retry = false;
+    let mut back = false;
     let focus_reset = app.request_focus_reset;
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.28);
         ui.label(RichText::new(&c.name).size(38.0).strong());
         ui.add_space(18.0);
-        ui.add(egui::Spinner::new().size(44.0).color(ACCENT_BRIGHT));
+        if c.error.is_none() || c.next_retry.is_some() {
+            ui.add(egui::Spinner::new().size(44.0).color(ACCENT_BRIGHT));
+        } else {
+            ui.add_space(44.0);
+        }
         ui.add_space(14.0);
         ui.label(RichText::new(&c.status).size(20.0));
+        if c.attempt > 0 {
+            ui.label(RichText::new(format!("Attempt {}", c.attempt)).color(TEXT_DIM));
+        }
         if let Some(w) = c.wait_seconds.filter(|w| *w > 0) {
             ui.label(
                 RichText::new(format!("Estimated wait: {} min", (w + 59) / 60)).color(TEXT_DIM),
             );
         }
+        if let Some(at) = c.next_retry {
+            let seconds = at.saturating_duration_since(Instant::now()).as_secs();
+            ui.label(RichText::new(format!("Automatic retry in {seconds}s")).color(TEXT_DIM));
+        }
+        if let Some(error) = &c.error {
+            ui.add_space(8.0);
+            ui.label(RichText::new(error).color(Color32::from_rgb(255, 120, 120)));
+        }
         ui.label(RichText::new(format!("{} s", c.started.elapsed().as_secs())).color(TEXT_DIM));
         ui.add_space(24.0);
-        let b = ui.add(egui::Button::new("Cancel").min_size(vec2(200.0, 44.0)));
-        if focus_reset {
-            b.request_focus();
-        }
-        if b.clicked() {
-            cancel = true;
+        if c.can_retry {
+            let width = 2.0 * 200.0 + ui.spacing().item_spacing.x;
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                let retry_button = ui.add(egui::Button::new("Retry").min_size(vec2(200.0, 44.0)));
+                if focus_reset {
+                    retry_button.request_focus();
+                }
+                if retry_button.clicked() {
+                    retry = true;
+                }
+                if ui
+                    .add(egui::Button::new("Back").min_size(vec2(200.0, 44.0)))
+                    .clicked()
+                {
+                    back = true;
+                }
+            });
+        } else {
+            let b = ui.add(egui::Button::new("Cancel").min_size(vec2(200.0, 44.0)));
+            if focus_reset {
+                b.request_focus();
+            }
+            if b.clicked() {
+                back = true;
+            }
         }
     });
-    ui.ctx().request_repaint_after(Duration::from_millis(250));
-    if cancel {
-        app.end_stream(Some("Cancelled".into()));
+    ui.ctx().request_repaint_after(Duration::from_millis(100));
+    if retry {
+        app.retry_connect();
+    }
+    if back {
+        app.cancel_connecting();
     }
 }
 

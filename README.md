@@ -152,6 +152,8 @@ Debug environment variables:
 | `NIMBUS_PLAYOUT_MS=<ms>` | target playout buffer, 0 disables it (default 50) |
 | `RUST_LOG=info,nimbus=debug,xcloud=debug` | verbose stream, keyframe and protocol logging |
 
+Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and session IDs.
+
 ## Settings
 
 | Setting | Notes |
@@ -223,6 +225,11 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
   issue with the log if something fails.
 * Input protocol v7 (1-byte report type) and v8+ are both supported. The
   version is taken from the server's SDP answer.
+* Streams recover from transport/network loss and app resume with automatic
+  reconnect attempts at 1, 2, 4, 8, and 15 seconds. Exhausted retries show a
+  controller-navigable Retry/Back screen; cancelling during connect stops the
+  startup task and session. Auth expiry stops the stream, preserves the loaded
+  library/tab, and resumes the same target after sign-in.
 * Not implemented yet: voice chat (microphone), touch controls, native
   mouse & keyboard input for xCloud titles, multiple accounts.
 * No rumble: the controller library (gilrs) can't drive it on macOS.

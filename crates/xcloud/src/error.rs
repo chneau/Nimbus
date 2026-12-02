@@ -2,9 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("network error: {0}")]
+    #[error("network error")]
     Network(#[from] reqwest::Error),
-    #[error("HTTP {status}: {body}")]
+    #[error("HTTP {status}")]
     Http { status: u16, body: String },
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),

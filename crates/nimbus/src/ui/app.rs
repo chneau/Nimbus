@@ -85,6 +85,10 @@ pub struct Connecting {
     pub status: String,
     pub started: Instant,
     pub wait_seconds: Option<i64>,
+    pub attempt: u32,
+    pub next_retry: Option<Instant>,
+    pub error: Option<String>,
+    pub can_retry: bool,
 }
 
 pub enum Screen {
@@ -102,8 +106,8 @@ pub enum Backend {
     Consoles(u64, Result<(String, Vec<Console>), String>),
     Cloud(u64, Result<Option<CloudLibrary>, String>),
     StreamProgress(u64, SessionProgress),
-    StreamStarted(u64, Result<StreamSession, String>),
-    AuthExpired(u64, String),
+    StreamStarted(u64, Result<StreamSession, StreamFailure>),
+    AuthExpired(u64),
 }
 
 #[derive(Clone)]
@@ -120,9 +124,84 @@ impl StreamTarget {
     }
 }
 
+const RETRY_DELAYS: [u64; 6] = [1, 2, 4, 8, 15, 30];
+const MAX_AUTO_RETRIES: u32 = 5;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+pub struct StreamFailure {
+    pub message: String,
+    pub retryable: bool,
+    pub auth: bool,
+}
+
+impl StreamFailure {
+    fn from_error(error: &xcloud::Error) -> Self {
+        let message = match error {
+            xcloud::Error::Network(_) => {
+                "Network connection failed. Check Wi-Fi/Ethernet and retry.".into()
+            }
+            xcloud::Error::Http { status, .. } => {
+                format!("Xbox service error (HTTP {status}). Retry or go back.")
+            }
+            xcloud::Error::Rtc(_) => "The streaming transport failed. Retry the connection.".into(),
+            xcloud::Error::Io(_) => "A local network/socket error occurred. Retry.".into(),
+            _ => error.to_string(),
+        };
+        let (retryable, auth) = match error {
+            xcloud::Error::Network(_) | xcloud::Error::Io(_) | xcloud::Error::Rtc(_) => {
+                (true, false)
+            }
+            xcloud::Error::Http { status, .. } => (
+                *status == 408 || *status == 425 || *status == 429 || *status >= 500,
+                *status == 401 || *status == 403,
+            ),
+            xcloud::Error::Session(message) => (session_error_retryable(message), false),
+            xcloud::Error::ReauthRequired(_)
+            | xcloud::Error::Auth(_)
+            | xcloud::Error::NotSignedIn => (false, true),
+            xcloud::Error::Cancelled | xcloud::Error::Json(_) => (false, false),
+        };
+        Self {
+            message,
+            retryable,
+            auth,
+        }
+    }
+}
+
+fn session_error_retryable(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "network",
+        "timed out",
+        "timeout",
+        "not reachable",
+        "unreachable",
+        "session no longer",
+        "session ended",
+        "stream stopped",
+        "no usable network",
+        "no usable ice",
+        "sdp",
+        "exchange",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+#[derive(Clone)]
+struct Recovery {
+    target: StreamTarget,
+    attempt: u32,
+    next_at: Instant,
+    auto: bool,
+}
+
 pub struct ActiveStream {
     pub id: u64,
     pub name: String,
+    pub target: StreamTarget,
     pub session: Option<StreamSession>,
     task: Option<tokio::task::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
@@ -171,6 +250,8 @@ pub struct App {
     pub search: String,
     pub show_all_games: bool,
     pub stream: Option<ActiveStream>,
+    recovery: Option<Recovery>,
+    reauth_target: Option<StreamTarget>,
     next_stream_id: u64,
     login_task: Option<tokio::task::JoinHandle<()>>,
     login_epoch: u64,
@@ -240,6 +321,8 @@ impl App {
             search: String::new(),
             show_all_games: false,
             stream: None,
+            recovery: None,
+            reauth_target: None,
             next_stream_id: 1,
             login_task: None,
             login_epoch: 0,
@@ -347,11 +430,13 @@ impl App {
         self.next_login_epoch = self.next_login_epoch.wrapping_add(1);
         self.login_epoch = self.next_login_epoch;
         if matches!(self.screen, Screen::Login(_)) {
+            self.reauth_target = None;
             self.screen = Screen::Login(LoginState::Idle);
         }
     }
 
     pub fn sign_out(&mut self) {
+        self.reauth_target = None;
         self.cancel_login();
         self.backend_epoch = self.backend_epoch.wrapping_add(1);
         if let Some(acc) = self.account.take() {
@@ -371,7 +456,7 @@ impl App {
             self.spawn(async move {
                 match acc.web_xsts().await {
                     Ok(t) => Backend::Profile(epoch, Ok(t.gamertag.unwrap_or_default())),
-                    Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(epoch, e),
+                    Err(xcloud::Error::ReauthRequired(_)) => Backend::AuthExpired(epoch),
                     Err(e) => Backend::Profile(epoch, Err(e.to_string())),
                 }
             });
@@ -439,7 +524,7 @@ impl App {
             }
             .await;
             match result {
-                Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(epoch, e),
+                Err(xcloud::Error::ReauthRequired(_)) => Backend::AuthExpired(epoch),
                 r => Backend::Consoles(epoch, r.map_err(|e| e.to_string())),
             }
         });
@@ -573,7 +658,7 @@ impl App {
             }
             .await;
             match result {
-                Err(xcloud::Error::ReauthRequired(e)) => Backend::AuthExpired(epoch, e),
+                Err(xcloud::Error::ReauthRequired(_)) => Backend::AuthExpired(epoch),
                 r => Backend::Cloud(epoch, r.map_err(|e: xcloud::Error| e.to_string())),
             }
         });
@@ -583,6 +668,7 @@ impl App {
         if self.stream.is_some() {
             return;
         }
+        let attempt = self.recovery.as_ref().map_or(0, |r| r.attempt);
         let id = self.next_stream_id;
         self.next_stream_id += 1;
         let (video_tx, video_rx) = bounded(4);
@@ -701,7 +787,7 @@ impl App {
             .await;
             let _ = tx.send(Backend::StreamStarted(
                 id,
-                result.map_err(|e| e.to_string()),
+                result.map_err(|e| StreamFailure::from_error(&e)),
             ));
             let _ = waker.try_send(());
         });
@@ -709,6 +795,7 @@ impl App {
         self.stream = Some(ActiveStream {
             id,
             name: target.name().to_owned(),
+            target: target.clone(),
             session: None,
             task: Some(task),
             created,
@@ -737,16 +824,21 @@ impl App {
         });
         self.screen = Screen::Connecting(Connecting {
             name: target.name().to_owned(),
-            status: "Requesting a session…".into(),
+            status: if attempt == 0 {
+                "Requesting a session…".into()
+            } else {
+                format!("Reconnecting (attempt {attempt})…")
+            },
             started: Instant::now(),
             wait_seconds: None,
+            attempt,
+            next_retry: None,
+            error: None,
+            can_retry: false,
         });
     }
 
-    pub fn end_stream(&mut self, reason: Option<String>) {
-        let Some(mut s) = self.stream.take() else {
-            return;
-        };
+    fn stop_active_stream(&mut self, mut s: ActiveStream) {
         *self.shared.stream.lock() = None;
         self.shared
             .menu_open
@@ -776,6 +868,18 @@ impl App {
                 a.join();
             }
         });
+    }
+
+    pub fn end_stream(&mut self, reason: Option<String>) {
+        self.recovery = None;
+        let Some(s) = self.stream.take() else {
+            if matches!(self.screen, Screen::Connecting(_)) {
+                self.screen = Screen::Home;
+                self.request_focus_reset = true;
+            }
+            return;
+        };
+        self.stop_active_stream(s);
         let _ = self.main_tx.send(MainMsg::ShowCursor(true));
         if self.settings.fullscreen_on_stream {
             let _ = self.main_tx.send(MainMsg::SetFullscreen(false));
@@ -787,6 +891,191 @@ impl App {
         }
         self.consoles = Load::NotLoaded;
         self.refresh_consoles();
+    }
+
+    fn retry_delay(attempt: u32) -> Duration {
+        let index = attempt.saturating_sub(1).min(RETRY_DELAYS.len() as u32 - 1) as usize;
+        Duration::from_secs(RETRY_DELAYS[index])
+    }
+
+    fn begin_recovery(&mut self, message: String) {
+        let Some(s) = self.stream.take() else {
+            return;
+        };
+        let target = s.target.clone();
+        self.stop_active_stream(s);
+        let _ = self.main_tx.send(MainMsg::ShowCursor(true));
+        let attempt = self.recovery.as_ref().map_or(1, |r| r.attempt + 1);
+        let next_at = Instant::now() + Self::retry_delay(attempt);
+        tracing::info!(attempt, "stream disconnected; scheduling reconnect");
+        self.recovery = Some(Recovery {
+            target: target.clone(),
+            attempt,
+            next_at,
+            auto: true,
+        });
+        self.screen = Screen::Connecting(Connecting {
+            name: target.name().to_owned(),
+            status: format!(
+                "Connection lost. Retrying in {}s…",
+                Self::retry_delay(attempt).as_secs()
+            ),
+            started: Instant::now(),
+            wait_seconds: None,
+            attempt,
+            next_retry: Some(next_at),
+            error: Some(message),
+            can_retry: true,
+        });
+        self.request_focus_reset = true;
+    }
+
+    fn fail_stream(&mut self, failure: StreamFailure) {
+        if failure.auth {
+            self.begin_reauth(failure.message);
+            return;
+        }
+        let target = self
+            .stream
+            .as_ref()
+            .map(|s| s.target.clone())
+            .or_else(|| self.recovery.as_ref().map(|r| r.target.clone()));
+        if let Some(s) = self.stream.take() {
+            self.stop_active_stream(s);
+        }
+        let _ = self.main_tx.send(MainMsg::ShowCursor(true));
+        let Some(target) = target else {
+            self.toast(failure.message);
+            return;
+        };
+        let previous = self.recovery.as_ref().map_or(0, |r| r.attempt);
+        let next_attempt = previous.saturating_add(1);
+        let auto = failure.retryable && next_attempt <= MAX_AUTO_RETRIES;
+        let next_at = Instant::now()
+            + if auto {
+                Self::retry_delay(next_attempt)
+            } else {
+                Duration::ZERO
+            };
+        tracing::warn!(
+            attempt = next_attempt,
+            auto,
+            retryable = failure.retryable,
+            "stream connection failed"
+        );
+        self.recovery = Some(Recovery {
+            target: target.clone(),
+            attempt: next_attempt,
+            next_at,
+            auto,
+        });
+        self.screen = Screen::Connecting(Connecting {
+            name: target.name().to_owned(),
+            status: if auto {
+                format!(
+                    "Connection failed. Retrying in {}s…",
+                    Self::retry_delay(next_attempt).as_secs()
+                )
+            } else {
+                "Could not connect.".into()
+            },
+            started: Instant::now(),
+            wait_seconds: None,
+            attempt: next_attempt,
+            next_retry: auto.then_some(next_at),
+            error: Some(failure.message),
+            can_retry: true,
+        });
+        self.request_focus_reset = true;
+    }
+
+    pub fn retry_connect(&mut self) {
+        let Some(recovery) = self.recovery.as_ref() else {
+            return;
+        };
+        let target = recovery.target.clone();
+        self.recovery = Some(Recovery {
+            target: target.clone(),
+            attempt: 1,
+            next_at: Instant::now(),
+            auto: true,
+        });
+        if self.stream.is_none() {
+            self.start_stream(target);
+        }
+    }
+
+    pub fn cancel_connecting(&mut self) {
+        self.recovery = None;
+        self.end_stream(None);
+    }
+
+    fn begin_reauth(&mut self, message: String) {
+        let target = self
+            .stream
+            .as_ref()
+            .map(|s| s.target.clone())
+            .or_else(|| self.recovery.as_ref().map(|r| r.target.clone()));
+        if let Some(s) = self.stream.take() {
+            self.stop_active_stream(s);
+        }
+        let _ = self.main_tx.send(MainMsg::ShowCursor(true));
+        self.recovery = None;
+        self.backend_epoch = self.backend_epoch.wrapping_add(1);
+        if target.is_some() {
+            self.reauth_target = target;
+        }
+        self.cancel_login_task();
+        if let Some(acc) = self.account.take() {
+            acc.delete_saved();
+        }
+        self.gamertag = None;
+        if self.consoles.is_loading() {
+            self.consoles = Load::NotLoaded;
+        }
+        if self.cloud.is_loading() {
+            self.cloud = Load::NotLoaded;
+        }
+        self.screen = Screen::Login(LoginState::Error(message));
+        self.request_focus_reset = true;
+    }
+
+    pub fn reauth_pending(&self) -> bool {
+        self.reauth_target.is_some()
+    }
+
+    fn tick_recovery(&mut self) {
+        if let Screen::Connecting(c) = &self.screen
+            && self.stream.is_some()
+            && c.started.elapsed() > CONNECT_TIMEOUT
+        {
+            self.fail_stream(StreamFailure {
+                message: "Connecting timed out. The console may be asleep or unreachable.".into(),
+                retryable: true,
+                auth: false,
+            });
+            return;
+        }
+        let Some(recovery) = self.recovery.as_ref() else {
+            return;
+        };
+        if !recovery.auto || self.stream.is_some() || Instant::now() < recovery.next_at {
+            return;
+        }
+        let target = recovery.target.clone();
+        let attempt = recovery.attempt;
+        tracing::info!(attempt, "reconnect attempt starting");
+        self.start_stream(target);
+    }
+
+    pub fn on_resume(&mut self) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.next_at = Instant::now();
+            return;
+        }
+        if matches!(self.screen, Screen::Streaming) && self.video_stalled(Duration::from_secs(2)) {
+            self.begin_recovery("Connection lost after resume.".into());
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -937,7 +1226,11 @@ impl App {
                 true
             }
             (Screen::Connecting(_), NavAction::Back) => {
-                self.end_stream(Some("Cancelled".into()));
+                self.cancel_connecting();
+                true
+            }
+            (Screen::Login(_), NavAction::Back) => {
+                self.cancel_login();
                 true
             }
             (Screen::Streaming, NavAction::Back) => {
@@ -956,6 +1249,7 @@ impl App {
             self.on_backend(ctx, msg);
         }
         self.poll_stream();
+        self.tick_recovery();
         if let Some((_, t)) = &self.toast
             && t.elapsed() > Duration::from_secs(8)
         {
@@ -986,7 +1280,13 @@ impl App {
                 self.account = Some(acc);
                 self.screen = Screen::Home;
                 self.request_focus_reset = true;
-                self.refresh_all();
+                if let Some(target) = self.reauth_target.take() {
+                    self.start_stream(target);
+                    self.toast("Signed in. Reconnecting to your session…");
+                    self.refresh_all();
+                } else {
+                    self.refresh_all();
+                }
             }
             Backend::LoggedIn(epoch, Err(e)) => {
                 if epoch != self.login_epoch {
@@ -1051,13 +1351,12 @@ impl App {
                     self.cloud = Load::Failed(e);
                 }
             }
-            Backend::AuthExpired(epoch, e) => {
+            Backend::AuthExpired(epoch) => {
                 if epoch != self.backend_epoch {
                     return;
                 }
-                tracing::warn!("auth expired: {e}");
-                self.sign_out();
-                self.toast("Your session expired, please sign in again.");
+                tracing::warn!("authentication expired; reauthentication required");
+                self.begin_reauth("Your Xbox session expired. Sign in again to continue.".into());
             }
             Backend::StreamProgress(id, p) => {
                 if self.stream.as_ref().map(|s| s.id) != Some(id) {
@@ -1087,6 +1386,7 @@ impl App {
                 }
                 match result {
                     Ok(session) => {
+                        self.recovery = None;
                         if let Some(s) = self.stream.as_mut() {
                             s.task = None;
                             *self.shared.stream.lock() = Some(session.handle.clone());
@@ -1103,7 +1403,7 @@ impl App {
                             let _ = self.main_tx.send(MainMsg::SetFullscreen(true));
                         }
                     }
-                    Err(e) => self.end_stream(Some(format!("Could not start the stream: {e}"))),
+                    Err(failure) => self.fail_stream(failure),
                 }
             }
         }
@@ -1196,7 +1496,43 @@ impl App {
             }
         }
         if let Some(reason) = disconnect {
-            self.end_stream(Some(reason));
+            self.begin_recovery(reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_retryable_and_auth_failures() {
+        let network = StreamFailure::from_error(&xcloud::Error::Http {
+            status: 503,
+            body: "secret".into(),
+        });
+        assert!(network.retryable);
+        assert!(!network.auth);
+
+        let auth = StreamFailure::from_error(&xcloud::Error::ReauthRequired("secret".into()));
+        assert!(auth.auth);
+        assert!(!auth.retryable);
+
+        let console = StreamFailure::from_error(&xcloud::Error::Session(
+            "The console is not reachable".into(),
+        ));
+        assert!(console.retryable);
+
+        let region = StreamFailure::from_error(&xcloud::Error::Session("no xCloud region".into()));
+        assert!(!region.retryable);
+    }
+
+    #[test]
+    fn http_error_display_does_not_include_body() {
+        let error = xcloud::Error::Http {
+            status: 500,
+            body: "sensitive response".into(),
+        };
+        assert!(!error.to_string().contains("sensitive"));
     }
 }
