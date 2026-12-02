@@ -1,9 +1,9 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-#[cfg(target_os = "linux")]
-use nimbus_media::video::DmaBufImage;
 use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
+#[cfg(target_os = "linux")]
+use nimbus_media::video::{DmaBufImage, DmaBufPlaneFormat};
 
 use crate::settings::{PresentPref, Upscaling};
 
@@ -653,16 +653,21 @@ impl Renderer {
     }
 
     #[cfg(target_os = "linux")]
+    fn dmabuf_texture_format(format: DmaBufPlaneFormat) -> wgpu::TextureFormat {
+        match format {
+            DmaBufPlaneFormat::R8 => wgpu::TextureFormat::R8Unorm,
+            DmaBufPlaneFormat::Rg8 => wgpu::TextureFormat::Rg8Unorm,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn upload_dmabuf(&mut self, img: &DmaBufImage) -> bool {
         let Some(hal_device) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
             return false;
         };
         let mut textures = Vec::with_capacity(img.plane_count());
         for (i, plane) in img.planes().enumerate() {
-            let format = match (img.layout, i) {
-                (PixelLayout::Nv12, 1) => wgpu::TextureFormat::Rg8Unorm,
-                _ => wgpu::TextureFormat::R8Unorm,
-            };
+            let format = Self::dmabuf_texture_format(plane.format);
             let size = wgpu::Extent3d {
                 width: plane.width,
                 height: plane.height,

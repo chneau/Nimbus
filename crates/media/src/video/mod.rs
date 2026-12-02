@@ -112,11 +112,19 @@ pub enum FrameImage {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaBufPlaneFormat {
+    R8,
+    Rg8,
+}
+
+#[cfg(target_os = "linux")]
 pub struct DmaBufPlane {
     pub fd: OwnedFd,
     pub offset: u64,
     pub stride: u64,
     pub modifier: u64,
+    pub format: DmaBufPlaneFormat,
     pub width: u32,
     pub height: u32,
 }

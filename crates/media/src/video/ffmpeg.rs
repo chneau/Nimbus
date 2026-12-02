@@ -5,13 +5,221 @@ use std::ptr;
 use ffmpeg_sys_next as ff;
 
 use super::{
-    BufferPool, CpuImage, DmaBufImage, DmaBufPlane, FrameImage, Matrix, PixelLayout, Plane,
-    VideoFrame,
+    BufferPool, CpuImage, DmaBufImage, DmaBufPlane, DmaBufPlaneFormat, FrameImage, Matrix,
+    PixelLayout, Plane, VideoFrame,
 };
 use crate::MediaError;
 
 const DRM_FORMAT_NV12: u32 = 0x3231_564e;
 const DRM_FORMAT_YUV420: u32 = 0x3231_5559;
+const DRM_FORMAT_R8: u32 = 0x2020_3852;
+const DRM_FORMAT_GR88: u32 = 0x3838_5247;
+const DRM_FORMAT_RG88: u32 = 0x3838_4752;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+#[derive(Clone, Copy)]
+struct DmaBufPlaneSpec {
+    object_index: usize,
+    offset: u64,
+    pitch: u64,
+    modifier: u64,
+    format: DmaBufPlaneFormat,
+    width: u32,
+    height: u32,
+}
+
+struct DmaBufLayout {
+    layout: PixelLayout,
+    planes: [Option<DmaBufPlaneSpec>; 3],
+    count: usize,
+}
+
+fn dmabuf_layout(
+    desc: &ff::AVDRMFrameDescriptor,
+    width: u32,
+    height: u32,
+) -> Result<DmaBufLayout, String> {
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
+    if desc.nb_layers < 0 || desc.nb_layers as usize > desc.layers.len() {
+        return Err(format!(
+            "DRM frame has invalid layer count {}",
+            desc.nb_layers
+        ));
+    }
+    if desc.nb_objects < 0 || desc.nb_objects as usize > desc.objects.len() {
+        return Err(format!(
+            "DRM frame has invalid object count {}",
+            desc.nb_objects
+        ));
+    }
+    let layers = &desc.layers[..desc.nb_layers as usize];
+    let mut planes: [Option<DmaBufPlaneSpec>; 3] = [None, None, None];
+    let mut count = 0usize;
+    let mut interleaved_chroma = false;
+    for layer in layers {
+        if layer.nb_planes < 0 || layer.nb_planes as usize > layer.planes.len() {
+            return Err(format!(
+                "DRM layer has invalid plane count {}",
+                layer.nb_planes
+            ));
+        }
+        let layer_planes = &layer.planes[..layer.nb_planes as usize];
+        let push = |planes: &mut [Option<DmaBufPlaneSpec>; 3],
+                    count: &mut usize,
+                    plane: &ff::AVDRMPlaneDescriptor,
+                    format: DmaBufPlaneFormat,
+                    width: u32,
+                    height: u32|
+         -> Result<(), String> {
+            if *count >= planes.len() {
+                return Err("DRM frame has more than three importable planes".into());
+            }
+            if plane.object_index < 0 || plane.object_index >= desc.nb_objects {
+                return Err("DRM plane object index is invalid".into());
+            }
+            if plane.offset < 0 || plane.pitch <= 0 {
+                return Err("DRM plane offset/pitch is invalid".into());
+            }
+            let object = &desc.objects[plane.object_index as usize];
+            if object.format_modifier == DRM_FORMAT_MOD_INVALID {
+                return Err("DRM plane modifier is invalid".into());
+            }
+            planes[*count] = Some(DmaBufPlaneSpec {
+                object_index: plane.object_index as usize,
+                offset: plane.offset as u64,
+                pitch: plane.pitch as u64,
+                modifier: object.format_modifier,
+                format,
+                width,
+                height,
+            });
+            *count += 1;
+            Ok(())
+        };
+        match layer.format {
+            DRM_FORMAT_NV12 => {
+                if layer.nb_planes != 2 {
+                    return Err(format!(
+                        "DRM NV12 layer has {} planes, expected 2",
+                        layer.nb_planes
+                    ));
+                }
+                push(
+                    &mut planes,
+                    &mut count,
+                    &layer_planes[0],
+                    DmaBufPlaneFormat::R8,
+                    width,
+                    height,
+                )?;
+                push(
+                    &mut planes,
+                    &mut count,
+                    &layer_planes[1],
+                    DmaBufPlaneFormat::Rg8,
+                    chroma_width,
+                    chroma_height,
+                )?;
+                interleaved_chroma = true;
+            }
+            DRM_FORMAT_YUV420 => {
+                if layer.nb_planes != 3 {
+                    return Err(format!(
+                        "DRM YUV420 layer has {} planes, expected 3",
+                        layer.nb_planes
+                    ));
+                }
+                push(
+                    &mut planes,
+                    &mut count,
+                    &layer_planes[0],
+                    DmaBufPlaneFormat::R8,
+                    width,
+                    height,
+                )?;
+                for plane in &layer_planes[1..] {
+                    push(
+                        &mut planes,
+                        &mut count,
+                        plane,
+                        DmaBufPlaneFormat::R8,
+                        chroma_width,
+                        chroma_height,
+                    )?;
+                }
+            }
+            DRM_FORMAT_R8 => {
+                if layer.nb_planes != 1 {
+                    return Err(format!(
+                        "DRM R8 layer has {} planes, expected 1",
+                        layer.nb_planes
+                    ));
+                }
+                if interleaved_chroma {
+                    return Err("DRM luma plane follows interleaved chroma".into());
+                }
+                let (plane_width, plane_height) = if count == 0 {
+                    (width, height)
+                } else {
+                    (chroma_width, chroma_height)
+                };
+                push(
+                    &mut planes,
+                    &mut count,
+                    &layer_planes[0],
+                    DmaBufPlaneFormat::R8,
+                    plane_width,
+                    plane_height,
+                )?;
+            }
+            DRM_FORMAT_GR88 | DRM_FORMAT_RG88 => {
+                if layer.nb_planes != 1 {
+                    return Err(format!(
+                        "DRM RG88 layer has {} planes, expected 1",
+                        layer.nb_planes
+                    ));
+                }
+                if count != 1 || interleaved_chroma {
+                    return Err(
+                        "DRM interleaved chroma layer is not preceded by one luma plane".into(),
+                    );
+                }
+                push(
+                    &mut planes,
+                    &mut count,
+                    &layer_planes[0],
+                    DmaBufPlaneFormat::Rg8,
+                    chroma_width,
+                    chroma_height,
+                )?;
+                interleaved_chroma = true;
+            }
+            format => {
+                return Err(format!(
+                    "DRM layer format 0x{format:x} is not NV12/YUV420/R8/GR88"
+                ));
+            }
+        }
+    }
+    let layout = match (count, interleaved_chroma) {
+        (2, true) => PixelLayout::Nv12,
+        (3, false) => PixelLayout::Yuv420p,
+        (2, false) => {
+            return Err("DRM frame has separate luma planes without a chroma plane pair".into());
+        }
+        _ => {
+            return Err(format!(
+                "DRM frame has {count} planes and interleaved_chroma={interleaved_chroma}"
+            ));
+        }
+    };
+    Ok(DmaBufLayout {
+        layout,
+        planes,
+        count,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HwPreference {
@@ -32,6 +240,7 @@ pub struct VideoDecoder {
     pool: BufferPool,
     consecutive_errors: u32,
     dmabuf_failure_logged: bool,
+    dmabuf_layout_logged: bool,
 }
 
 unsafe impl Send for VideoDecoder {}
@@ -113,6 +322,7 @@ impl VideoDecoder {
                 pool: BufferPool::default(),
                 consecutive_errors: 0,
                 dmabuf_failure_logged: false,
+                dmabuf_layout_logged: false,
             };
             (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as i32;
             (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST;
@@ -270,64 +480,69 @@ impl VideoDecoder {
                 return Ok(None);
             }
             let desc = (*self.drm_frame).data[0] as *const ff::AVDRMFrameDescriptor;
-            if desc.is_null() || (*desc).nb_layers != 1 {
-                self.note_dmabuf_failure("DRM frame has no single layer");
-                ff::av_frame_unref(self.drm_frame);
-                return Ok(None);
-            }
-            let layer = &(*desc).layers[0];
-            let layout = if layer.format == DRM_FORMAT_NV12 {
-                PixelLayout::Nv12
-            } else if layer.format == DRM_FORMAT_YUV420 {
-                PixelLayout::Yuv420p
-            } else {
-                self.note_dmabuf_failure(&format!(
-                    "DRM layer format 0x{:x} is not NV12/YUV420",
-                    layer.format
-                ));
-                ff::av_frame_unref(self.drm_frame);
-                return Ok(None);
-            };
-            let count = match layout {
-                PixelLayout::Nv12 => 2,
-                PixelLayout::Yuv420p => 3,
-            };
-            if layer.nb_planes < count {
-                self.note_dmabuf_failure("DRM layer has too few planes");
+            if desc.is_null() {
+                self.note_dmabuf_failure("DRM frame descriptor is null");
                 ff::av_frame_unref(self.drm_frame);
                 return Ok(None);
             }
             let f = &*src;
             let width = f.width as u32;
             let height = f.height as u32;
-            let mut planes: [Option<DmaBufPlane>; 3] = [None, None, None];
-            for (i, plane) in layer.planes.iter().take(count as usize).enumerate() {
-                let plane = *plane;
-                if plane.object_index < 0 || plane.object_index >= (*desc).nb_objects {
-                    self.note_dmabuf_failure("DRM plane object index is invalid");
+            let parsed = match dmabuf_layout(&*desc, width, height) {
+                Ok(parsed) => parsed,
+                Err(reason) => {
+                    self.note_dmabuf_failure(&reason);
                     ff::av_frame_unref(self.drm_frame);
                     return Ok(None);
                 }
-                let object = &(*desc).objects[plane.object_index as usize];
+            };
+            let mut planes: [Option<DmaBufPlane>; 3] = [None, None, None];
+            for (i, spec) in parsed.planes.iter().take(parsed.count).enumerate() {
+                let Some(spec) = spec.as_ref() else {
+                    self.note_dmabuf_failure("DRM plane spec is missing");
+                    ff::av_frame_unref(self.drm_frame);
+                    return Ok(None);
+                };
+                let object = &(*desc).objects[spec.object_index];
                 let fd = libc::dup(object.fd);
                 if fd < 0 {
                     self.note_dmabuf_failure("dup(DRM plane fd) failed");
                     ff::av_frame_unref(self.drm_frame);
                     return Ok(None);
                 }
-                let (pw, ph) = if i == 0 {
-                    (width, height)
-                } else {
-                    (width.div_ceil(2), height.div_ceil(2))
-                };
                 planes[i] = Some(DmaBufPlane {
                     fd: OwnedFd::from_raw_fd(fd),
-                    offset: plane.offset as u64,
-                    stride: plane.pitch as u64,
-                    modifier: object.format_modifier,
-                    width: pw,
-                    height: ph,
+                    offset: spec.offset,
+                    stride: spec.pitch,
+                    modifier: spec.modifier,
+                    format: spec.format,
+                    width: spec.width,
+                    height: spec.height,
                 });
+            }
+            if !self.dmabuf_layout_logged {
+                let layer_formats = (&(*desc).layers)[..(*desc).nb_layers as usize]
+                    .iter()
+                    .map(|layer| format!("0x{:x}", layer.format))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let plane_formats = parsed
+                    .planes
+                    .iter()
+                    .take(parsed.count)
+                    .flatten()
+                    .map(|p| format!("{:?}", p.format))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                tracing::info!(
+                    layers = (*desc).nb_layers,
+                    layer_formats,
+                    planes = parsed.count,
+                    plane_formats,
+                    layout = ?parsed.layout,
+                    "DMA-BUF import layout"
+                );
+                self.dmabuf_layout_logged = true;
             }
             let full_range = f.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG;
             let matrix = match f.colorspace {
@@ -343,7 +558,10 @@ impl VideoDecoder {
                 full_range,
                 matrix,
                 pts: f.pts,
-                image: FrameImage::DmaBuf(DmaBufImage { layout, planes }),
+                image: FrameImage::DmaBuf(DmaBufImage {
+                    layout: parsed.layout,
+                    planes,
+                }),
             };
             ff::av_frame_unref(self.drm_frame);
             Ok(Some(frame))
