@@ -180,6 +180,10 @@ fn video_thread(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        if !f.contiguous && !f.keyframe && !waiting_for_keyframe {
+            tracing::debug!("video frame loss; waiting for keyframe");
+            waiting_for_keyframe = true;
+        }
         if f.needs_keyframe && !f.keyframe && !waiting_for_keyframe {
             waiting_for_keyframe = true;
             request_keyframe(&shared);
