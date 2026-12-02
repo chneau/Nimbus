@@ -722,6 +722,7 @@ impl App {
             self.shared.clone(),
             self.frame_notify.clone(),
             events_tx.clone(),
+            self.settings.software_decode,
         );
         let audio =
             AudioPipeline::spawn(audio_rx, self.settings.audio_buffer_ms, events_tx.clone());

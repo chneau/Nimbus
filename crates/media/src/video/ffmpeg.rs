@@ -1,224 +1,131 @@
 use std::ffi::CStr;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ffmpeg_sys_next as ff;
 
 use super::{
-    BufferPool, CpuImage, DmaBufImage, DmaBufPlane, DmaBufPlaneFormat, FrameImage, Matrix,
-    PixelLayout, Plane, VideoFrame,
+    BufferPool, CpuImage, DmaBufImage, DmaBufPlane, FrameImage, Matrix, PixelLayout, Plane,
+    VideoFrame, export_sync_file,
 };
 use crate::MediaError;
 
 const DRM_FORMAT_NV12: u32 = 0x3231_564e;
-const DRM_FORMAT_YUV420: u32 = 0x3231_5559;
-const DRM_FORMAT_R8: u32 = 0x2020_3852;
-const DRM_FORMAT_GR88: u32 = 0x3838_5247;
-const DRM_FORMAT_RG88: u32 = 0x3838_4752;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
-#[derive(Clone, Copy)]
-struct DmaBufPlaneSpec {
+static NEXT_DECODER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Nv12Layout {
     object_index: usize,
-    offset: u64,
-    pitch: u64,
     modifier: u64,
-    format: DmaBufPlaneFormat,
-    width: u32,
-    height: u32,
+    planes: [DmaBufPlane; 2],
 }
 
-struct DmaBufLayout {
-    layout: PixelLayout,
-    planes: [Option<DmaBufPlaneSpec>; 3],
-    count: usize,
-}
-
-fn dmabuf_layout(
+fn nv12_layout(
     desc: &ff::AVDRMFrameDescriptor,
     width: u32,
     height: u32,
-) -> Result<DmaBufLayout, String> {
-    let chroma_width = width.div_ceil(2);
-    let chroma_height = height.div_ceil(2);
-    if desc.nb_layers < 0 || desc.nb_layers as usize > desc.layers.len() {
+) -> Result<Nv12Layout, String> {
+    if desc.nb_layers != 1 {
         return Err(format!(
-            "DRM frame has invalid layer count {}",
+            "DRM NV12 frame has {} layers, expected 1",
             desc.nb_layers
         ));
     }
-    if desc.nb_objects < 0 || desc.nb_objects as usize > desc.objects.len() {
+    if desc.nb_objects < 1 || desc.nb_objects as usize > desc.objects.len() {
         return Err(format!(
             "DRM frame has invalid object count {}",
             desc.nb_objects
         ));
     }
-    let layers = &desc.layers[..desc.nb_layers as usize];
-    let mut planes: [Option<DmaBufPlaneSpec>; 3] = [None, None, None];
-    let mut count = 0usize;
-    let mut interleaved_chroma = false;
-    for layer in layers {
-        if layer.nb_planes < 0 || layer.nb_planes as usize > layer.planes.len() {
-            return Err(format!(
-                "DRM layer has invalid plane count {}",
-                layer.nb_planes
-            ));
-        }
-        let layer_planes = &layer.planes[..layer.nb_planes as usize];
-        let push = |planes: &mut [Option<DmaBufPlaneSpec>; 3],
-                    count: &mut usize,
-                    plane: &ff::AVDRMPlaneDescriptor,
-                    format: DmaBufPlaneFormat,
-                    width: u32,
-                    height: u32|
-         -> Result<(), String> {
-            if *count >= planes.len() {
-                return Err("DRM frame has more than three importable planes".into());
-            }
-            if plane.object_index < 0 || plane.object_index >= desc.nb_objects {
-                return Err("DRM plane object index is invalid".into());
-            }
-            if plane.offset < 0 || plane.pitch <= 0 {
-                return Err("DRM plane offset/pitch is invalid".into());
-            }
-            let object = &desc.objects[plane.object_index as usize];
-            if object.format_modifier == DRM_FORMAT_MOD_INVALID {
-                return Err("DRM plane modifier is invalid".into());
-            }
-            planes[*count] = Some(DmaBufPlaneSpec {
-                object_index: plane.object_index as usize,
-                offset: plane.offset as u64,
-                pitch: plane.pitch as u64,
-                modifier: object.format_modifier,
-                format,
-                width,
-                height,
-            });
-            *count += 1;
-            Ok(())
-        };
-        match layer.format {
-            DRM_FORMAT_NV12 => {
-                if layer.nb_planes != 2 {
-                    return Err(format!(
-                        "DRM NV12 layer has {} planes, expected 2",
-                        layer.nb_planes
-                    ));
-                }
-                push(
-                    &mut planes,
-                    &mut count,
-                    &layer_planes[0],
-                    DmaBufPlaneFormat::R8,
-                    width,
-                    height,
-                )?;
-                push(
-                    &mut planes,
-                    &mut count,
-                    &layer_planes[1],
-                    DmaBufPlaneFormat::Rg8,
-                    chroma_width,
-                    chroma_height,
-                )?;
-                interleaved_chroma = true;
-            }
-            DRM_FORMAT_YUV420 => {
-                if layer.nb_planes != 3 {
-                    return Err(format!(
-                        "DRM YUV420 layer has {} planes, expected 3",
-                        layer.nb_planes
-                    ));
-                }
-                push(
-                    &mut planes,
-                    &mut count,
-                    &layer_planes[0],
-                    DmaBufPlaneFormat::R8,
-                    width,
-                    height,
-                )?;
-                for plane in &layer_planes[1..] {
-                    push(
-                        &mut planes,
-                        &mut count,
-                        plane,
-                        DmaBufPlaneFormat::R8,
-                        chroma_width,
-                        chroma_height,
-                    )?;
-                }
-            }
-            DRM_FORMAT_R8 => {
-                if layer.nb_planes != 1 {
-                    return Err(format!(
-                        "DRM R8 layer has {} planes, expected 1",
-                        layer.nb_planes
-                    ));
-                }
-                if interleaved_chroma {
-                    return Err("DRM luma plane follows interleaved chroma".into());
-                }
-                let (plane_width, plane_height) = if count == 0 {
-                    (width, height)
-                } else {
-                    (chroma_width, chroma_height)
-                };
-                push(
-                    &mut planes,
-                    &mut count,
-                    &layer_planes[0],
-                    DmaBufPlaneFormat::R8,
-                    plane_width,
-                    plane_height,
-                )?;
-            }
-            DRM_FORMAT_GR88 | DRM_FORMAT_RG88 => {
-                if layer.nb_planes != 1 {
-                    return Err(format!(
-                        "DRM RG88 layer has {} planes, expected 1",
-                        layer.nb_planes
-                    ));
-                }
-                if count != 1 || interleaved_chroma {
-                    return Err(
-                        "DRM interleaved chroma layer is not preceded by one luma plane".into(),
-                    );
-                }
-                push(
-                    &mut planes,
-                    &mut count,
-                    &layer_planes[0],
-                    DmaBufPlaneFormat::Rg8,
-                    chroma_width,
-                    chroma_height,
-                )?;
-                interleaved_chroma = true;
-            }
-            format => {
-                return Err(format!(
-                    "DRM layer format 0x{format:x} is not NV12/YUV420/R8/GR88"
-                ));
-            }
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(format!("NV12 frame {width}x{height} has an odd dimension"));
+    }
+    let layer = &desc.layers[0];
+    if layer.format != DRM_FORMAT_NV12 {
+        return Err(format!("DRM layer format 0x{:x} is not NV12", layer.format));
+    }
+    if layer.nb_planes != 2 {
+        return Err(format!(
+            "DRM NV12 layer has {} planes, expected 2",
+            layer.nb_planes
+        ));
+    }
+    let planes = &layer.planes[..2];
+    if planes[0].object_index != planes[1].object_index {
+        return Err("DRM NV12 planes live in separate memory objects".into());
+    }
+    if planes[0].object_index < 0 || planes[0].object_index >= desc.nb_objects {
+        return Err("DRM plane object index is invalid".into());
+    }
+    let object_index = planes[0].object_index as usize;
+    let object = &desc.objects[object_index];
+    if object.format_modifier == DRM_FORMAT_MOD_INVALID {
+        return Err("DRM plane modifier is invalid".into());
+    }
+    for plane in planes {
+        if plane.offset < 0 || plane.pitch <= 0 {
+            return Err("DRM plane offset/pitch is invalid".into());
         }
     }
-    let layout = match (count, interleaved_chroma) {
-        (2, true) => PixelLayout::Nv12,
-        (3, false) => PixelLayout::Yuv420p,
-        (2, false) => {
-            return Err("DRM frame has separate luma planes without a chroma plane pair".into());
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
+    let luma_stride = planes[0].pitch as u64;
+    let chroma_stride = planes[1].pitch as u64;
+    if luma_stride < width as u64 || chroma_stride < chroma_width as u64 * 2 {
+        return Err("DRM plane pitch is smaller than its row".into());
+    }
+    let object_size = object.size as u64;
+    for (plane, plane_height) in [
+        (&planes[0], height as u64),
+        (&planes[1], chroma_height as u64),
+    ] {
+        let end = plane.offset as u64 + plane.pitch as u64 * plane_height;
+        if end > object_size {
+            return Err("DRM plane exceeds its memory object".into());
         }
-        _ => {
-            return Err(format!(
-                "DRM frame has {count} planes and interleaved_chroma={interleaved_chroma}"
-            ));
-        }
-    };
-    Ok(DmaBufLayout {
-        layout,
-        planes,
-        count,
+    }
+    Ok(Nv12Layout {
+        object_index,
+        modifier: object.format_modifier,
+        planes: [
+            DmaBufPlane {
+                offset: planes[0].offset as u64,
+                stride: planes[0].pitch as u64,
+                width,
+                height,
+            },
+            DmaBufPlane {
+                offset: planes[1].offset as u64,
+                stride: chroma_stride,
+                width: chroma_width,
+                height: chroma_height,
+            },
+        ],
     })
+}
+
+pub struct DmaBufLease {
+    mapped: *mut ff::AVFrame,
+    surface: *mut ff::AVFrame,
+}
+
+unsafe impl Send for DmaBufLease {}
+
+impl DmaBufLease {
+    pub(crate) fn new(mapped: *mut ff::AVFrame, surface: *mut ff::AVFrame) -> Self {
+        Self { mapped, surface }
+    }
+}
+
+impl Drop for DmaBufLease {
+    fn drop(&mut self) {
+        unsafe {
+            ff::av_frame_free(&mut self.mapped);
+            ff::av_frame_free(&mut self.surface);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +139,7 @@ pub struct VideoDecoder {
     pkt: *mut ff::AVPacket,
     frame: *mut ff::AVFrame,
     sw_frame: *mut ff::AVFrame,
-    drm_frame: *mut ff::AVFrame,
+    decoder_id: u64,
     hw_device: *mut ff::AVBufferRef,
     hw_format: Option<ff::AVPixelFormat>,
     backend: &'static str,
@@ -242,6 +149,7 @@ pub struct VideoDecoder {
     keyframe_needed: bool,
     dmabuf_failure_logged: bool,
     dmabuf_layout_logged: bool,
+    dmabuf_skip_logged: bool,
 }
 
 unsafe impl Send for VideoDecoder {}
@@ -285,6 +193,10 @@ impl VideoDecoder {
         Self::with_preference(HwPreference::Auto)
     }
 
+    pub fn new_software() -> Result<Self, MediaError> {
+        Self::with_preference(HwPreference::SoftwareOnly)
+    }
+
     fn with_preference(pref: HwPreference) -> Result<Self, MediaError> {
         crate::init_ffmpeg();
         if pref == HwPreference::Auto {
@@ -315,7 +227,7 @@ impl VideoDecoder {
                 pkt: ff::av_packet_alloc(),
                 frame: ff::av_frame_alloc(),
                 sw_frame: ff::av_frame_alloc(),
-                drm_frame: ff::av_frame_alloc(),
+                decoder_id: NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed),
                 hw_device: ptr::null_mut(),
                 hw_format: None,
                 backend: "Software",
@@ -325,6 +237,7 @@ impl VideoDecoder {
                 keyframe_needed: true,
                 dmabuf_failure_logged: false,
                 dmabuf_layout_logged: false,
+                dmabuf_skip_logged: false,
             };
             (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as i32;
             (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST;
@@ -488,78 +401,86 @@ impl VideoDecoder {
         src: *mut ff::AVFrame,
     ) -> Result<Option<VideoFrame>, MediaError> {
         unsafe {
-            ff::av_frame_unref(self.drm_frame);
-            (*self.drm_frame).format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
-            let ret = ff::av_hwframe_map(self.drm_frame, src, ff::AV_HWFRAME_MAP_READ as i32);
+            let mut mapped = ff::av_frame_alloc();
+            if mapped.is_null() {
+                self.note_dmabuf_failure("av_frame_alloc for DRM frame failed");
+                return Ok(None);
+            }
+            (*mapped).format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
+            let ret = ff::av_hwframe_map(mapped, src, ff::AV_HWFRAME_MAP_READ as i32);
             if ret < 0 {
+                ff::av_frame_free(&mut mapped);
                 self.note_dmabuf_failure(&format!(
                     "av_hwframe_map(VAAPI->DRM_PRIME) failed: {}",
                     av_err(ret)
                 ));
                 return Ok(None);
             }
-            let desc = (*self.drm_frame).data[0] as *const ff::AVDRMFrameDescriptor;
+            let desc = (*mapped).data[0] as *const ff::AVDRMFrameDescriptor;
             if desc.is_null() {
+                ff::av_frame_free(&mut mapped);
                 self.note_dmabuf_failure("DRM frame descriptor is null");
-                ff::av_frame_unref(self.drm_frame);
                 return Ok(None);
             }
             let f = &*src;
             let width = f.width as u32;
             let height = f.height as u32;
-            let parsed = match dmabuf_layout(&*desc, width, height) {
+            let parsed = match nv12_layout(&*desc, width, height) {
                 Ok(parsed) => parsed,
                 Err(reason) => {
-                    self.note_dmabuf_failure(&reason);
-                    ff::av_frame_unref(self.drm_frame);
+                    ff::av_frame_free(&mut mapped);
+                    if !self.dmabuf_skip_logged {
+                        tracing::debug!(reason, "DMA-BUF layout requires CPU transfer");
+                        self.dmabuf_skip_logged = true;
+                    }
                     return Ok(None);
                 }
             };
-            let mut planes: [Option<DmaBufPlane>; 3] = [None, None, None];
-            for (i, spec) in parsed.planes.iter().take(parsed.count).enumerate() {
-                let Some(spec) = spec.as_ref() else {
-                    self.note_dmabuf_failure("DRM plane spec is missing");
-                    ff::av_frame_unref(self.drm_frame);
-                    return Ok(None);
-                };
-                let object = &(*desc).objects[spec.object_index];
-                let fd = libc::dup(object.fd);
-                if fd < 0 {
-                    self.note_dmabuf_failure("dup(DRM plane fd) failed");
-                    ff::av_frame_unref(self.drm_frame);
+            let object = &(*desc).objects[parsed.object_index];
+            let raw_fd = libc::dup(object.fd);
+            if raw_fd < 0 {
+                ff::av_frame_free(&mut mapped);
+                self.note_dmabuf_failure("dup(DRM object fd) failed");
+                return Ok(None);
+            }
+            let fd = OwnedFd::from_raw_fd(raw_fd);
+            let producer_sync = match export_sync_file(fd.as_fd()) {
+                Ok(sync) => Some(sync),
+                Err(error) => {
+                    ff::av_frame_free(&mut mapped);
+                    self.note_dmabuf_failure(&format!(
+                        "DMA_BUF_IOCTL_EXPORT_SYNC_FILE failed: {error}"
+                    ));
                     return Ok(None);
                 }
-                planes[i] = Some(DmaBufPlane {
-                    fd: OwnedFd::from_raw_fd(fd),
-                    offset: spec.offset,
-                    stride: spec.pitch,
-                    modifier: spec.modifier,
-                    format: spec.format,
-                    width: spec.width,
-                    height: spec.height,
-                });
+            };
+            let mut surface = ff::av_frame_alloc();
+            if surface.is_null() || ff::av_frame_ref(surface, src) < 0 {
+                if !surface.is_null() {
+                    ff::av_frame_free(&mut surface);
+                }
+                ff::av_frame_free(&mut mapped);
+                self.note_dmabuf_failure("av_frame_ref for the VA-API surface failed");
+                return Ok(None);
             }
+            let lease = DmaBufLease::new(mapped, surface);
+            let buffer_ref = (*src).buf[0];
+            let buffer_id = if buffer_ref.is_null() {
+                0
+            } else {
+                (*buffer_ref).data as usize as u64
+            };
             if !self.dmabuf_layout_logged {
-                let layer_formats = (&(*desc).layers)[..(*desc).nb_layers as usize]
-                    .iter()
-                    .map(|layer| format!("0x{:x}", layer.format))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let plane_formats = parsed
-                    .planes
-                    .iter()
-                    .take(parsed.count)
-                    .flatten()
-                    .map(|p| format!("{:?}", p.format))
-                    .collect::<Vec<_>>()
-                    .join(",");
                 tracing::info!(
-                    layers = (*desc).nb_layers,
-                    layer_formats,
-                    planes = parsed.count,
-                    plane_formats,
-                    layout = ?parsed.layout,
-                    "DMA-BUF import layout"
+                    width,
+                    height,
+                    modifier = format!("0x{:016x}", parsed.modifier),
+                    y_offset = parsed.planes[0].offset,
+                    y_stride = parsed.planes[0].stride,
+                    uv_offset = parsed.planes[1].offset,
+                    uv_stride = parsed.planes[1].stride,
+                    buffer_id,
+                    "NV12 DMA-BUF import layout"
                 );
                 self.dmabuf_layout_logged = true;
             }
@@ -571,19 +492,26 @@ impl VideoDecoder {
                 ff::AVColorSpace::AVCOL_SPC_UNSPECIFIED if height < 720 => Matrix::Bt601,
                 _ => Matrix::Bt709,
             };
-            let frame = VideoFrame {
+            Ok(Some(VideoFrame {
                 width,
                 height,
                 full_range,
                 matrix,
                 pts: f.pts,
-                image: FrameImage::DmaBuf(DmaBufImage {
-                    layout: parsed.layout,
-                    planes,
-                }),
-            };
-            ff::av_frame_unref(self.drm_frame);
-            Ok(Some(frame))
+                image: FrameImage::DmaBuf(DmaBufImage::new(
+                    super::DmaBufImageSpec {
+                        width,
+                        height,
+                        modifier: parsed.modifier,
+                        decoder_id: self.decoder_id,
+                        buffer_id,
+                        fd,
+                        planes: parsed.planes,
+                        producer_sync,
+                    },
+                    lease,
+                )),
+            }))
         }
     }
 
@@ -687,7 +615,7 @@ impl Drop for VideoDecoder {
         unsafe {
             ff::av_frame_free(&mut self.frame);
             ff::av_frame_free(&mut self.sw_frame);
-            ff::av_frame_free(&mut self.drm_frame);
+
             ff::av_packet_free(&mut self.pkt);
             ff::avcodec_free_context(&mut self.ctx);
             if !self.hw_device.is_null() {

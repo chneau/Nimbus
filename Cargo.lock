@@ -2138,6 +2138,7 @@ name = "nimbus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "cpal",
  "crossbeam-channel",
@@ -2147,6 +2148,7 @@ dependencies = [
  "flate2",
  "gilrs",
  "image",
+ "libc",
  "nimbus-media",
  "objc2 0.6.5",
  "objc2-metal 0.3.2",

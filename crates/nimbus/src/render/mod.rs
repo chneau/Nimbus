@@ -1,11 +1,18 @@
+#[cfg(target_os = "linux")]
+use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
 #[cfg(target_os = "linux")]
-use nimbus_media::video::{DmaBufImage, DmaBufPlaneFormat};
+use nimbus_media::video::{DmaBufImage, DmaBufLease};
 
 use crate::settings::{PresentPref, Upscaling};
+
+#[cfg(target_os = "linux")]
+mod dmabuf;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -58,7 +65,73 @@ struct VideoTextures {
     bind_group: wgpu::BindGroup,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DmaBufKey {
+    decoder_id: u64,
+    buffer_id: u64,
+    width: u32,
+    height: u32,
+    modifier: u64,
+    planes: [(u64, u64, u32, u32); 2],
+}
+
+#[cfg(target_os = "linux")]
+impl DmaBufKey {
+    fn new(image: &DmaBufImage) -> Self {
+        let planes = image.planes();
+        Self {
+            decoder_id: image.decoder_id,
+            buffer_id: image.buffer_id,
+            width: image.width,
+            height: image.height,
+            modifier: image.modifier,
+            planes: [
+                (
+                    planes[0].offset,
+                    planes[0].stride,
+                    planes[0].width,
+                    planes[0].height,
+                ),
+                (
+                    planes[1].offset,
+                    planes[1].stride,
+                    planes[1].width,
+                    planes[1].height,
+                ),
+            ],
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct CachedDmaBuf {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingDmaBuf {
+    producer_sync: Option<OwnedFd>,
+    consumer_release: OwnedFd,
+    lease: Option<DmaBufLease>,
+}
+
+#[cfg(target_os = "linux")]
+const IMPORT_STATE: wgpu::TextureUses =
+    wgpu::TextureUses::RESOURCE.union(wgpu::TextureUses::COPY_SRC);
+#[cfg(target_os = "linux")]
+const DMABUF_CACHE_LIMIT: usize = 32;
+
 pub struct Renderer {
+    #[cfg(target_os = "linux")]
+    interop: Option<dmabuf::DmaBufImporter>,
+    #[cfg(target_os = "linux")]
+    dmabuf_cache: HashMap<DmaBufKey, CachedDmaBuf>,
+    #[cfg(target_os = "linux")]
+    dmabuf_order: VecDeque<DmaBufKey>,
+    #[cfg(target_os = "linux")]
+    pending_dmabuf: Option<PendingDmaBuf>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
@@ -118,6 +191,20 @@ fn pick_present_mode(pref: PresentPref, available: &[wgpu::PresentMode]) -> wgpu
         .unwrap_or(P::Fifo)
 }
 
+fn request_device(
+    adapter: &wgpu::Adapter,
+    features: wgpu::Features,
+    limits: &wgpu::Limits,
+) -> Result<(wgpu::Device, wgpu::Queue)> {
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("nimbus"),
+        required_features: features,
+        required_limits: limits.clone(),
+        ..Default::default()
+    }))
+    .context("request_device")
+}
+
 impl Renderer {
     pub fn new(
         instance: &wgpu::Instance,
@@ -138,44 +225,71 @@ impl Renderer {
         .context("no compatible GPU adapter")?;
         let info = adapter.get_info();
         tracing::info!(name = %info.name, backend = ?info.backend, "GPU adapter");
-        let dma_feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-        let adapter_dma = adapter.features().contains(dma_feature);
-        let required_features = if adapter_dma {
-            dma_feature
-        } else {
-            wgpu::Features::empty()
+        let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        #[cfg(target_os = "linux")]
+        let (device, queue, interop) = {
+            let dma_feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+            let nv12_feature = wgpu::Features::TEXTURE_FORMAT_NV12;
+            let adapter_dma = adapter.features().contains(dma_feature);
+            let adapter_nv12 = adapter.features().contains(nv12_feature);
+            let required = if adapter_dma && adapter_nv12 {
+                dma_feature | nv12_feature
+            } else if adapter_dma {
+                dma_feature
+            } else {
+                wgpu::Features::empty()
+            };
+            let attempt = info.backend == wgpu::Backend::Vulkan && adapter_dma && adapter_nv12;
+            if attempt {
+                match unsafe { dmabuf::open_device(&adapter, required, &limits) } {
+                    Ok(Some((device, queue))) => {
+                        let importer = match dmabuf::DmaBufImporter::new(&device) {
+                            Ok(importer) => importer,
+                            Err(error) => {
+                                tracing::warn!(%error, "DMA-BUF semaphore interop unavailable");
+                                None
+                            }
+                        };
+                        (device, queue, importer)
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            "VK_KHR_external_semaphore_fd unavailable; zero-copy disabled"
+                        );
+                        let (device, queue) = request_device(&adapter, required, &limits)?;
+                        (device, queue, None)
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Vulkan interop device unavailable; using the default device");
+                        let (device, queue) = request_device(&adapter, required, &limits)?;
+                        (device, queue, None)
+                    }
+                }
+            } else {
+                let (device, queue) = request_device(&adapter, required, &limits)?;
+                (device, queue, None)
+            }
         };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("nimbus"),
-            required_features,
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            ..Default::default()
-        }))
-        .context("request_device")?;
+        #[cfg(not(target_os = "linux"))]
+        let (device, queue) =
+            request_device(&adapter, wgpu::Features::empty(), &limits).context("request_device")?;
         #[cfg(target_os = "linux")]
         {
-            let device_dma = device.features().contains(dma_feature);
-            let capable = adapter_dma && info.backend == wgpu::Backend::Vulkan && device_dma;
+            let capable = interop.is_some();
             let enabled = zero_copy && capable;
             nimbus_media::video::set_dmabuf_capable(capable);
             nimbus_media::video::set_dmabuf_supported(enabled);
             tracing::info!(
                 dmabuf = enabled,
-                adapter_dma,
-                device_dma,
+                capable,
                 backend = ?info.backend,
                 "video interop"
             );
             if !enabled {
                 let reason = if !zero_copy {
                     "zero-copy disabled in settings"
-                } else if info.backend != wgpu::Backend::Vulkan {
-                    "wgpu backend is not Vulkan"
-                } else if !adapter_dma {
-                    "adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
-                } else if !device_dma {
-                    "device lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
+                } else if !capable {
+                    "DMA-BUF import or explicit sync unavailable"
                 } else {
                     "DMA-BUF unavailable"
                 };
@@ -468,6 +582,14 @@ impl Renderer {
         });
 
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            interop,
+            #[cfg(target_os = "linux")]
+            dmabuf_cache: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            dmabuf_order: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            pending_dmabuf: None,
             device,
             queue,
             surface,
@@ -615,6 +737,10 @@ impl Renderer {
     pub fn clear_video(&mut self) {
         self.video = None;
         self.fsr = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.pending_dmabuf = None;
+        }
     }
 
     pub fn has_video(&self) -> bool {
@@ -655,96 +781,140 @@ impl Renderer {
     }
 
     #[cfg(target_os = "linux")]
-    fn dmabuf_texture_format(format: DmaBufPlaneFormat) -> wgpu::TextureFormat {
-        match format {
-            DmaBufPlaneFormat::R8 => wgpu::TextureFormat::R8Unorm,
-            DmaBufPlaneFormat::Rg8 => wgpu::TextureFormat::Rg8Unorm,
-        }
+    fn dmabuf_bind_group(&self, texture: &wgpu::Texture) -> wgpu::BindGroup {
+        let y = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("NV12 luma"),
+            format: Some(wgpu::TextureFormat::R8Unorm),
+            aspect: wgpu::TextureAspect::Plane0,
+            ..Default::default()
+        });
+        let uv = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("NV12 chroma"),
+            format: Some(wgpu::TextureFormat::Rg8Unorm),
+            aspect: wgpu::TextureAspect::Plane1,
+            ..Default::default()
+        });
+        let v = self
+            .dummy
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("video dmabuf"),
+            layout: &self.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&uv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&v),
+                },
+            ],
+        })
     }
 
     #[cfg(target_os = "linux")]
     fn upload_dmabuf(&mut self, img: &DmaBufImage) -> bool {
-        let Some(hal_device) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
-            return false;
+        let key = DmaBufKey::new(img);
+        let (bind_group, new_texture) = match self.dmabuf_cache.get(&key) {
+            Some(cached) => (cached.bind_group.clone(), None),
+            None => {
+                let Some(interop) = self.interop.as_ref() else {
+                    return false;
+                };
+                let hal_texture = {
+                    let Some(hal_device) =
+                        (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() })
+                    else {
+                        return false;
+                    };
+                    match interop.import_texture(&hal_device, img) {
+                        Ok(texture) => texture,
+                        Err(error) => {
+                            tracing::warn!(%error, "NV12 DMA-BUF import failed");
+                            return false;
+                        }
+                    }
+                };
+                let desc = wgpu::TextureDescriptor {
+                    label: Some("NV12 DMA-BUF"),
+                    size: wgpu::Extent3d {
+                        width: img.width,
+                        height: img.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::NV12,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                };
+                let texture = unsafe {
+                    self.device
+                        .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                            hal_texture,
+                            &desc,
+                            IMPORT_STATE,
+                        )
+                };
+                let bind_group = self.dmabuf_bind_group(&texture);
+                (bind_group, Some(texture))
+            }
         };
-        let mut textures = Vec::with_capacity(img.plane_count());
-        for (i, plane) in img.planes().enumerate() {
-            let format = Self::dmabuf_texture_format(plane.format);
-            let size = wgpu::Extent3d {
-                width: plane.width,
-                height: plane.height,
-                depth_or_array_layers: 1,
-            };
-            let hal_desc = wgpu::hal::TextureDescriptor {
-                label: Some("dmabuf plane"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::wgt::TextureUses::RESOURCE,
-                memory_flags: wgpu::hal::MemoryFlags::empty(),
-                view_formats: Vec::new(),
-            };
-            let fd = match plane.fd.try_clone() {
-                Ok(fd) => fd,
-                Err(e) => {
-                    tracing::warn!("dmabuf fd clone failed: {e}");
-                    return false;
+        if let Some(texture) = new_texture {
+            self.dmabuf_cache.insert(
+                key,
+                CachedDmaBuf {
+                    _texture: texture,
+                    bind_group: bind_group.clone(),
+                },
+            );
+            self.dmabuf_order.push_back(key);
+            while self.dmabuf_order.len() > DMABUF_CACHE_LIMIT {
+                if let Some(oldest) = self.dmabuf_order.pop_front() {
+                    self.dmabuf_cache.remove(&oldest);
                 }
-            };
-            let hal_texture = match unsafe {
-                hal_device.texture_from_dmabuf_fd(
-                    fd,
-                    &hal_desc,
-                    plane.modifier,
-                    plane.stride,
-                    plane.offset,
-                )
-            } {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!(
-                        plane = i,
-                        format = ?format,
-                        modifier = format!("0x{:x}", plane.modifier),
-                        stride = plane.stride,
-                        offset = plane.offset,
-                        "dmabuf texture import failed: {e}"
-                    );
-                    return false;
-                }
-            };
-            let desc = wgpu::TextureDescriptor {
-                label: Some("dmabuf plane"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            };
-            let texture = unsafe {
-                self.device
-                    .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
-                        hal_texture,
-                        &desc,
-                        wgpu::wgt::TextureUses::RESOURCE,
-                    )
-            };
-            textures.push(texture);
+            }
         }
-        let bind_group = self.bind_group(&textures);
-        let Some(first) = img.planes().next() else {
+        let Some(producer_sync) = img.take_producer_sync() else {
+            tracing::warn!("DMA-BUF frame has no producer fence");
             return false;
         };
+        let Some(lease) = img.take_lease() else {
+            tracing::warn!("DMA-BUF frame has no surface lease");
+            return false;
+        };
+        let consumer_release = match img.try_clone_fd() {
+            Ok(fd) => fd,
+            Err(error) => {
+                tracing::warn!(%error, "DMA-BUF fd clone failed");
+                return false;
+            }
+        };
+        self.pending_dmabuf = Some(PendingDmaBuf {
+            producer_sync: Some(producer_sync),
+            consumer_release,
+            lease: Some(lease),
+        });
         self.video = Some(VideoTextures {
-            width: first.width,
-            height: first.height,
+            width: img.width,
+            height: img.height,
             layout: img.layout,
             zero_copy: true,
-            planes: textures,
+            planes: Vec::new(),
             bind_group,
         });
         true
@@ -1120,6 +1290,8 @@ impl Renderer {
         output: egui::FullOutput,
         pixels_per_point: f32,
     ) -> Option<FrameInfo> {
+        #[cfg(target_os = "linux")]
+        let _ = self.device.poll(wgpu::PollType::Poll);
         let surface_start = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
@@ -1307,9 +1479,74 @@ impl Renderer {
             .screenshot
             .take()
             .map(|p| (self.capture(&mut encoder, target), p));
+        #[cfg(target_os = "linux")]
+        let mut pending_dmabuf = self.pending_dmabuf.take();
+        #[cfg(target_os = "linux")]
+        let mut completion_ready = false;
+        #[cfg(target_os = "linux")]
+        if let Some(pending) = pending_dmabuf.as_mut()
+            && let Some(interop) = self.interop.as_ref()
+        {
+            if let Some(producer) = pending.producer_sync.take() {
+                let fallback = producer.try_clone().ok();
+                let acquire_failed = match interop.import_acquire(producer) {
+                    Ok(()) => false,
+                    Err(error) => {
+                        tracing::warn!(%error, "DMA-BUF acquire fence import failed");
+                        true
+                    }
+                };
+                if (acquire_failed || interop.stage_acquire(&self.queue).is_err())
+                    && let Some(fence) = fallback
+                {
+                    let _ = nimbus_media::video::wait_sync_file(fence.as_fd());
+                }
+            }
+            match interop.stage_completion(&self.queue) {
+                Ok(()) => completion_ready = true,
+                Err(error) => {
+                    tracing::warn!(%error, "DMA-BUF completion signal could not be staged");
+                }
+            }
+        }
         self.queue
             .submit(extra.into_iter().chain([encoder.finish()]));
         let submitted_at = Instant::now();
+        #[cfg(target_os = "linux")]
+        if let Some(mut pending) = pending_dmabuf {
+            let mut released = completion_ready;
+            if released {
+                if let Some(interop) = self.interop.as_ref() {
+                    match interop.export_completion() {
+                        Ok(fence) => {
+                            if let Err(error) = nimbus_media::video::attach_consumer_fence(
+                                pending.consumer_release.as_fd(),
+                                fence,
+                            ) {
+                                tracing::warn!(%error, "DMA-BUF release fence import failed");
+                                released = false;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "DMA-BUF completion fence export failed");
+                            released = false;
+                        }
+                    }
+                } else {
+                    released = false;
+                }
+            }
+            let lease = pending.lease.take();
+            if released {
+                if let Some(lease) = lease {
+                    self.queue.on_submitted_work_done(move || drop(lease));
+                }
+            } else {
+                nimbus_media::video::set_dmabuf_supported(false);
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                drop(lease);
+            }
+        }
         let presented = frame.is_some();
         if let Some(frame) = frame {
             self.queue.present(frame);
@@ -1327,5 +1564,11 @@ impl Renderer {
             submitted_at,
             presented_at,
         })
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 }

@@ -1005,7 +1005,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             section_title(ui, "Advanced");
             ui.label(
                 RichText::new(
-                    "Risky options. Zero-copy (Linux) applies immediately; start-fullscreen on the next launch.",
+                    "Risky options. Zero-copy (Linux) applies immediately; decoding and start-fullscreen apply on the next stream or launch.",
                 )
                 .color(TEXT_DIM),
             );
@@ -1016,6 +1016,12 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     "Zero-copy DMA-BUF",
                     &mut s.zero_copy,
                     &[(true, "On"), (false, "Off (CPU transfer)")],
+                );
+                changed |= choice(
+                    ui,
+                    "H.264 decoding",
+                    &mut s.software_decode,
+                    &[(false, "Hardware (VA-API)"), (true, "Software (FFmpeg)")],
                 );
             }
             changed |= choice(

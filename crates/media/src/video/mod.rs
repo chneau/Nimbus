@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "linux")]
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,7 +38,7 @@ pub mod videotoolbox;
 mod win_openh264;
 
 #[cfg(target_os = "linux")]
-pub use ffmpeg::VideoDecoder;
+pub use ffmpeg::{DmaBufLease, VideoDecoder};
 #[cfg(target_os = "macos")]
 pub use videotoolbox::{PixelBuffer, VideoDecoder};
 #[cfg(target_os = "windows")]
@@ -117,18 +117,9 @@ pub enum FrameImage {
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DmaBufPlaneFormat {
-    R8,
-    Rg8,
-}
-
-#[cfg(target_os = "linux")]
 pub struct DmaBufPlane {
-    pub fd: OwnedFd,
     pub offset: u64,
     pub stride: u64,
-    pub modifier: u64,
-    pub format: DmaBufPlaneFormat,
     pub width: u32,
     pub height: u32,
 }
@@ -136,17 +127,158 @@ pub struct DmaBufPlane {
 #[cfg(target_os = "linux")]
 pub struct DmaBufImage {
     pub layout: PixelLayout,
-    pub planes: [Option<DmaBufPlane>; 3],
+    pub width: u32,
+    pub height: u32,
+    pub modifier: u64,
+    pub decoder_id: u64,
+    pub buffer_id: u64,
+    fd: OwnedFd,
+    planes: [DmaBufPlane; 2],
+    producer_sync: Mutex<Option<OwnedFd>>,
+    lease: Mutex<Option<DmaBufLease>>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct DmaBufImageSpec {
+    pub width: u32,
+    pub height: u32,
+    pub modifier: u64,
+    pub decoder_id: u64,
+    pub buffer_id: u64,
+    pub fd: OwnedFd,
+    pub planes: [DmaBufPlane; 2],
+    pub producer_sync: Option<OwnedFd>,
 }
 
 #[cfg(target_os = "linux")]
 impl DmaBufImage {
-    pub fn planes(&self) -> impl Iterator<Item = &DmaBufPlane> {
-        self.planes.iter().flatten()
+    pub(crate) fn new(spec: DmaBufImageSpec, lease: DmaBufLease) -> Self {
+        Self {
+            layout: PixelLayout::Nv12,
+            width: spec.width,
+            height: spec.height,
+            modifier: spec.modifier,
+            decoder_id: spec.decoder_id,
+            buffer_id: spec.buffer_id,
+            fd: spec.fd,
+            planes: spec.planes,
+            producer_sync: Mutex::new(spec.producer_sync),
+            lease: Mutex::new(Some(lease)),
+        }
     }
 
-    pub fn plane_count(&self) -> usize {
-        self.planes.iter().flatten().count()
+    pub fn planes(&self) -> &[DmaBufPlane; 2] {
+        &self.planes
+    }
+
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    pub fn try_clone_fd(&self) -> std::io::Result<OwnedFd> {
+        self.fd.try_clone()
+    }
+
+    pub fn take_producer_sync(&self) -> Option<OwnedFd> {
+        self.producer_sync.lock().ok()?.take()
+    }
+
+    pub fn take_lease(&self) -> Option<DmaBufLease> {
+        self.lease.lock().ok()?.take()
+    }
+}
+
+#[cfg(target_os = "linux")]
+const fn dma_buf_ioctl(direction: u32, request: u8, size: usize) -> libc::c_ulong {
+    ((direction << 30) | ((size as u32) << 16) | ((b'b' as u32) << 8) | request as u32)
+        as libc::c_ulong
+}
+
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_READ: u32 = 1;
+#[cfg(target_os = "linux")]
+const DMA_BUF_SYNC_WRITE: u32 = 2;
+#[cfg(target_os = "linux")]
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::c_ulong =
+    dma_buf_ioctl(3, 2, std::mem::size_of::<DmaBufExportSyncFile>());
+#[cfg(target_os = "linux")]
+const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::c_ulong =
+    dma_buf_ioctl(1, 3, std::mem::size_of::<DmaBufImportSyncFile>());
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct DmaBufExportSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct DmaBufImportSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn export_sync_file(fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+    let mut arg = DmaBufExportSyncFile {
+        flags: DMA_BUF_SYNC_READ,
+        fd: -1,
+    };
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &mut arg) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if arg.fd < 0 {
+        return Err(std::io::Error::other(
+            "dma-buf export returned no sync file",
+        ));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(arg.fd) })
+}
+
+#[cfg(target_os = "linux")]
+pub fn wait_sync_file(fence: BorrowedFd<'_>) -> std::io::Result<()> {
+    let mut poll_fd = libc::pollfd {
+        fd: fence.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let result = unsafe { libc::poll(&mut poll_fd, 1, -1) };
+        if result > 0 {
+            if poll_fd.revents & libc::POLLIN != 0 {
+                return Ok(());
+            }
+            return Err(std::io::Error::other("sync file reported an error"));
+        }
+        if result == 0 {
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn attach_consumer_fence(dma_buf: BorrowedFd<'_>, fence: OwnedFd) -> std::io::Result<()> {
+    let mut arg = DmaBufImportSyncFile {
+        flags: DMA_BUF_SYNC_WRITE,
+        fd: fence.as_raw_fd(),
+    };
+    let result = unsafe {
+        libc::ioctl(
+            dma_buf.as_raw_fd(),
+            DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
+            &mut arg,
+        )
+    };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

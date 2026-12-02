@@ -77,6 +77,7 @@ impl VideoPipeline {
         shared: Arc<Shared>,
         notify: Sender<()>,
         events: Sender<StreamEvent>,
+        software_decode: bool,
     ) -> Self {
         let mailbox = Arc::new(Mailbox::default());
         let stats = Arc::new(Mutex::new(DecodeStats::default()));
@@ -87,7 +88,7 @@ impl VideoPipeline {
                 .name("video-decode".into())
                 .spawn(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        video_thread(rx, shared, notify, mailbox, stats)
+                        video_thread(rx, shared, notify, mailbox, stats, software_decode)
                     }));
                     if let Err(payload) = outcome {
                         let message = crate::diagnostics::panic_payload(&payload);
@@ -124,8 +125,23 @@ fn request_keyframe(shared: &Shared) {
     }
 }
 
-fn open_decoder() -> Option<VideoDecoder> {
-    match VideoDecoder::new() {
+fn open_decoder(software: bool) -> Option<VideoDecoder> {
+    let opened = {
+        #[cfg(target_os = "linux")]
+        {
+            if software {
+                VideoDecoder::new_software()
+            } else {
+                VideoDecoder::new()
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = software;
+            VideoDecoder::new()
+        }
+    };
+    match opened {
         Ok(d) => Some(d),
         Err(e) => {
             tracing::error!("cannot create video decoder: {e}");
@@ -140,9 +156,10 @@ fn video_thread(
     notify: Sender<()>,
     mailbox: Arc<Mailbox>,
     stats: Arc<Mutex<DecodeStats>>,
+    software_decode: bool,
 ) {
     raise_priority();
-    let Some(mut dec) = open_decoder() else {
+    let Some(mut dec) = open_decoder(software_decode) else {
         return;
     };
     stats.lock().backend = dec.backend();
@@ -166,7 +183,7 @@ fn video_thread(
                     && last_reset.is_none_or(|t| now.duration_since(t) >= STALL_RESET * 2)
                 {
                     tracing::warn!("video decoder stalled; resetting");
-                    let Some(next) = open_decoder() else {
+                    let Some(next) = open_decoder(software_decode) else {
                         break;
                     };
                     dec = next;
