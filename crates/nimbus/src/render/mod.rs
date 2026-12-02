@@ -52,6 +52,8 @@ pub struct Renderer {
 }
 
 pub struct FrameInfo {
+    pub surface_wait_ms: f32,
+    pub submitted_at: Instant,
     pub presented_at: Instant,
 }
 
@@ -94,7 +96,8 @@ impl Renderer {
         let info = adapter.get_info();
         tracing::info!(name = %info.name, backend = ?info.backend, "GPU adapter");
         let dma_feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-        let required_features = if adapter.features().contains(dma_feature) {
+        let adapter_dma = adapter.features().contains(dma_feature);
+        let required_features = if adapter_dma {
             dma_feature
         } else {
             wgpu::Features::empty()
@@ -108,16 +111,30 @@ impl Renderer {
         }))
         .context("request_device")?;
         #[cfg(target_os = "linux")]
-        nimbus_media::video::set_dmabuf_supported(
-            required_features.contains(dma_feature)
-                && info.backend == wgpu::Backend::Vulkan
-                && device.features().contains(dma_feature),
-        );
-        #[cfg(target_os = "linux")]
-        tracing::info!(
-            dmabuf = nimbus_media::video::dmabuf_supported(),
-            "video interop"
-        );
+        {
+            let device_dma = device.features().contains(dma_feature);
+            let enabled = adapter_dma && info.backend == wgpu::Backend::Vulkan && device_dma;
+            nimbus_media::video::set_dmabuf_supported(enabled);
+            tracing::info!(
+                dmabuf = enabled,
+                adapter_dma,
+                device_dma,
+                backend = ?info.backend,
+                "video interop"
+            );
+            if !enabled {
+                let reason = if info.backend != wgpu::Backend::Vulkan {
+                    "wgpu backend is not Vulkan"
+                } else if !adapter_dma {
+                    "adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
+                } else if !device_dma {
+                    "device lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"
+                } else {
+                    "DMA-BUF unavailable"
+                };
+                tracing::warn!(reason, "video interop disabled");
+            }
+        }
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -478,7 +495,14 @@ impl Renderer {
             } {
                 Ok(t) => t,
                 Err(e) => {
-                    tracing::warn!("dmabuf texture import failed: {e}");
+                    tracing::warn!(
+                        plane = i,
+                        format = ?format,
+                        modifier = format!("0x{:x}", plane.modifier),
+                        stride = plane.stride,
+                        offset = plane.offset,
+                        "dmabuf texture import failed: {e}"
+                    );
                     return false;
                 }
             };
@@ -736,6 +760,7 @@ impl Renderer {
         output: egui::FullOutput,
         pixels_per_point: f32,
     ) -> Option<FrameInfo> {
+        let surface_start = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
@@ -759,6 +784,7 @@ impl Renderer {
                 None
             }
         };
+        let surface_wait_ms = surface_start.elapsed().as_secs_f32() * 1000.0;
         let offscreen = match (&frame, &self.screenshot) {
             (None, Some(_)) => Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("offscreen"),
@@ -843,6 +869,7 @@ impl Renderer {
             .map(|p| (self.capture(&mut encoder, target), p));
         self.queue
             .submit(extra.into_iter().chain([encoder.finish()]));
+        let submitted_at = Instant::now();
         let presented = frame.is_some();
         if let Some(frame) = frame {
             self.queue.present(frame);
@@ -855,6 +882,10 @@ impl Renderer {
             return None;
         }
 
-        Some(FrameInfo { presented_at })
+        Some(FrameInfo {
+            surface_wait_ms,
+            submitted_at,
+            presented_at,
+        })
     }
 }

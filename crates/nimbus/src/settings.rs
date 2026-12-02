@@ -18,7 +18,7 @@ impl PresentPref {
         match self {
             Self::LowLatency => "Low latency (mailbox)",
             Self::VSync => "V-Sync",
-            Self::Immediate => "Immediate (may tear)",
+            Self::Immediate => "Immediate (lowest latency, may tear)",
         }
     }
 }
@@ -58,6 +58,7 @@ pub struct Settings {
     pub playout_ms: u32,
     pub preset: Preset,
     pub dedup: bool,
+    pub present_fps: u32,
     pub locale: String,
     pub xcloud_region: Option<String>,
 }
@@ -78,6 +79,7 @@ impl Default for Settings {
             playout_ms: 50,
             preset: Preset::Balanced,
             dedup: true,
+            present_fps: 0,
             locale: "en-US".into(),
             xcloud_region: None,
         }

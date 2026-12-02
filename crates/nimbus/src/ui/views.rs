@@ -706,6 +706,12 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 &mut s.dedup,
                 &[(true, "Skip"), (false, "Present")],
             );
+            changed |= choice(
+                ui,
+                "Forced presentation FPS",
+                &mut s.present_fps,
+                &[(0, "Off"), (24, "24"), (30, "30"), (40, "40"), (60, "60")],
+            );
             let mut sharp = (s.sharpness * 100.0).round() as u32;
             if choice(
                 ui,
@@ -878,6 +884,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     let mut menu_playout = app.settings.playout_ms;
     let mut menu_preset = app.settings.preset;
     let mut menu_dedup = app.settings.dedup;
+    let mut menu_present_fps = app.settings.present_fps;
     let s = app.stream.as_ref().unwrap();
     if let Some(d) = &s.dialog {
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
@@ -975,6 +982,12 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                 &mut menu_dedup,
                                 &[(true, "Skip"), (false, "Present")],
                             );
+                            choice(
+                                ui,
+                                "FPS cap",
+                                &mut menu_present_fps,
+                                &[(0, "Off"), (24, "24"), (30, "30"), (40, "40"), (60, "60")],
+                            );
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -1008,7 +1021,11 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     if dedup_changed {
         app.settings.dedup = menu_dedup;
     }
-    if preset_changed || playout_changed || dedup_changed {
+    let fps_changed = menu_present_fps != app.settings.present_fps;
+    if fps_changed {
+        app.settings.present_fps = menu_present_fps;
+    }
+    if preset_changed || playout_changed || dedup_changed || fps_changed {
         app.save_settings();
     }
     match action {
@@ -1043,10 +1060,18 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
         d.backend.to_owned()
     };
     let mut lines = vec![
-        format!("{}x{} @ {:.0} fps   {}", d.width, d.height, s.fps, backend),
         format!(
-            "latency {:>5.1} ms = net {:.1} + decode {:.1} + render {:.1}",
-            s.latency_ms, s.queue_ms, d.decode_ms_avg, s.render_ms
+            "{}x{} · presented {:.0} fps · stream {:.0} fps   {}",
+            d.width, d.height, s.fps, d.stream_fps, backend
+        ),
+        format!(
+            "latency {:>5.1} ms = queue {:.1} + decode {:.1} + render {:.1} (surface {:.1}) + present {:.1}",
+            s.latency_ms,
+            s.queue_ms,
+            d.decode_ms_avg,
+            s.render_ms,
+            s.surface_wait_ms,
+            s.present_wait_ms
         ),
         format!(
             "bitrate {:>5.1} Mb/s   audio {:.0} kb/s",
@@ -1066,18 +1091,32 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
         ),
         format!("buffer  {:.0} ms", n.buffer_ms),
         format!(
-            "frames  {} decoded · {} skipped · {} hidden · {} dedup",
-            d.decoded_frames, d.skipped_frames, d.dropped_for_keyframe, d.dedup_skipped
+            "frames  {} decoded · {} skipped · {} hidden · {} dedup · {} fps-cap",
+            d.decoded_frames,
+            d.skipped_frames,
+            d.dropped_for_keyframe,
+            d.dedup_skipped,
+            d.target_skipped
         ),
     ];
     if d.stream_fps > 0.0 {
         lines.push(format!(
-            "source  {:.0} fps ({:.0} fps stream, {:.0}% duplicates)",
+            "source  {:.0} fps ({:.0}% duplicates, distance {:.2}/{:.2}, threshold {:.2})",
             d.source_fps,
-            d.stream_fps,
-            d.duplicate_ratio * 100.0
+            d.duplicate_ratio * 100.0,
+            d.distance_p50,
+            d.distance_p95,
+            d.duplicate_threshold
         ));
     }
+    lines.push(format!(
+        "target  {}",
+        if app.settings.present_fps == 0 {
+            "auto".to_owned()
+        } else {
+            format!("{} fps", app.settings.present_fps)
+        }
+    ));
     if let Some((w, h)) = s.server_video_size {
         lines.push(format!("server  {w}x{h}"));
     }

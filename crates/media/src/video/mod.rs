@@ -112,13 +112,15 @@ pub struct DmaBufImage {
 
 #[cfg(target_os = "linux")]
 impl DmaBufImage {
-    pub fn fingerprint(&self) -> Option<u64> {
+    pub fn fingerprint(&self) -> Option<FrameSignature> {
         let plane = self.planes.first()?;
         let page = 4096usize;
         let offset = plane.offset as usize;
         let base = offset & !(page - 1);
         let delta = offset - base;
-        let len = delta + plane.stride as usize * plane.height as usize;
+        let width = plane.width as usize;
+        let height = plane.height as usize;
+        let len = delta + plane.stride as usize * height;
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -133,31 +135,69 @@ impl DmaBufImage {
             return None;
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>().add(delta), len - delta) };
-        let hash = hash_plane(bytes, plane.stride as usize, plane.height);
+        let signature = block_means(bytes, plane.stride as usize, width, height);
         unsafe {
             libc::munmap(ptr, len);
         }
-        Some(hash)
+        Some(signature)
     }
 }
 
-pub(super) fn hash_plane(bytes: &[u8], stride: usize, height: u32) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let rows = height as usize;
-    let row_step = (rows / 32).max(1);
-    for y in (0..rows).step_by(row_step).take(32) {
-        let start = y * stride;
-        if start >= bytes.len() {
-            break;
-        }
-        let row = &bytes[start..(start + stride).min(bytes.len())];
-        let col_step = (row.len() / 32).max(1);
-        for x in (0..row.len()).step_by(col_step).take(32) {
-            hash ^= row[x] as u64;
-            hash = hash.wrapping_mul(0x100_0000_01b3);
+pub const BLOCK_GRID: usize = 16;
+const BLOCK_SAMPLES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSignature {
+    luma: [u8; BLOCK_GRID * BLOCK_GRID],
+}
+
+impl FrameSignature {
+    pub fn distance(self, other: Self) -> f32 {
+        let total: u32 = self
+            .luma
+            .iter()
+            .zip(other.luma.iter())
+            .map(|(a, b)| a.abs_diff(*b) as u32)
+            .sum();
+        total as f32 / (BLOCK_GRID * BLOCK_GRID) as f32
+    }
+}
+
+pub(super) fn block_means(
+    bytes: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+) -> FrameSignature {
+    let mut luma = [0u8; BLOCK_GRID * BLOCK_GRID];
+    if width == 0 || height == 0 || stride == 0 {
+        return FrameSignature { luma };
+    }
+    for by in 0..BLOCK_GRID {
+        let y0 = by * height / BLOCK_GRID;
+        let y1 = ((by + 1) * height / BLOCK_GRID).max(y0 + 1).min(height);
+        for bx in 0..BLOCK_GRID {
+            let x0 = bx * width / BLOCK_GRID;
+            let x1 = ((bx + 1) * width / BLOCK_GRID).max(x0 + 1).min(width);
+            let mut sum = 0u32;
+            for sy in 0..BLOCK_SAMPLES {
+                let y = y0 + sy * (y1 - y0) / BLOCK_SAMPLES;
+                let row_start = y * stride;
+                if row_start >= bytes.len() {
+                    continue;
+                }
+                let row = &bytes[row_start..(row_start + stride).min(bytes.len())];
+                for sx in 0..BLOCK_SAMPLES {
+                    let x = x0 + sx * (x1 - x0) / BLOCK_SAMPLES;
+                    if x < row.len() {
+                        sum += row[x] as u32;
+                    }
+                }
+            }
+            luma[by * BLOCK_GRID + bx] = (sum / (BLOCK_SAMPLES * BLOCK_SAMPLES) as u32) as u8;
         }
     }
-    hash
+    FrameSignature { luma }
 }
 
 pub struct VideoFrame {
@@ -190,11 +230,16 @@ impl VideoFrame {
         }
     }
 
-    pub fn fingerprint(&self) -> Option<u64> {
+    pub fn fingerprint(&self) -> Option<FrameSignature> {
         match &self.image {
             FrameImage::Cpu(c) => {
                 let plane = c.planes.first()?;
-                Some(hash_plane(c.plane(0), plane.stride, plane.height))
+                Some(block_means(
+                    c.plane(0),
+                    plane.stride,
+                    plane.width as usize,
+                    plane.height as usize,
+                ))
             }
             #[cfg(target_os = "linux")]
             FrameImage::DmaBuf(d) => d.fingerprint(),

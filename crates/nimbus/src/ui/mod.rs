@@ -349,7 +349,12 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         if let Some(info) = renderer.render(draw_video, &ctx, output, ppp)
             && let Some(pic) = pending_pic.take()
         {
-            app.on_presented(&pic, info.presented_at);
+            app.on_presented(
+                &pic,
+                info.surface_wait_ms,
+                info.submitted_at,
+                info.presented_at,
+            );
         }
         pending_pic = None;
     }

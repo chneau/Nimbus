@@ -82,6 +82,7 @@ pub struct Shared {
     pub menu_open: AtomicBool,
     deadzone_bits: AtomicU32,
     dedup: AtomicBool,
+    present_fps: AtomicU32,
 }
 
 impl Shared {
@@ -91,6 +92,7 @@ impl Shared {
             menu_open: AtomicBool::new(false),
             deadzone_bits: AtomicU32::new(deadzone.to_bits()),
             dedup: AtomicBool::new(true),
+            present_fps: AtomicU32::new(0),
         }
     }
 
@@ -108,6 +110,14 @@ impl Shared {
 
     pub fn set_dedup(&self, v: bool) {
         self.dedup.store(v, Ordering::Relaxed);
+    }
+
+    pub fn present_fps(&self) -> u32 {
+        self.present_fps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_present_fps(&self, v: u32) {
+        self.present_fps.store(v, Ordering::Relaxed);
     }
 
     pub fn game_input(&self) -> Option<StreamHandle> {

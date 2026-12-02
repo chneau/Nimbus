@@ -136,6 +136,8 @@ pub struct ActiveStream {
     pub latency_ms: f32,
     pub queue_ms: f32,
     pub render_ms: f32,
+    pub present_wait_ms: f32,
+    pub surface_wait_ms: f32,
     stats_ticks: u64,
     pub first_frame: Option<Instant>,
     pub server_video_size: Option<(u32, u32)>,
@@ -202,6 +204,7 @@ impl App {
             .build()
             .expect("http client");
         shared.set_dedup(settings.dedup);
+        shared.set_present_fps(settings.present_fps);
         let (backend_tx, backend_rx) = unbounded();
         let images = Images::new(
             rt.handle().clone(),
@@ -706,6 +709,8 @@ impl App {
             latency_ms: 0.0,
             queue_ms: 0.0,
             render_ms: 0.0,
+            present_wait_ms: 0.0,
+            surface_wait_ms: 0.0,
             stats_ticks: 0,
             first_frame: None,
             server_video_size: None,
@@ -799,7 +804,13 @@ impl App {
         s.video.as_ref()?.mailbox.take()
     }
 
-    pub fn on_presented(&mut self, pic: &DecodedPicture, presented: Instant) {
+    pub fn on_presented(
+        &mut self,
+        pic: &DecodedPicture,
+        surface_wait: f32,
+        submitted: Instant,
+        presented: Instant,
+    ) {
         let Some(s) = self.stream.as_mut() else {
             return;
         };
@@ -827,7 +838,9 @@ impl App {
         let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f32() * 1000.0;
         s.latency_ms = ema(s.latency_ms, ms(pic.arrival, presented));
         s.queue_ms = ema(s.queue_ms, ms(pic.arrival, pic.decode_start));
-        s.render_ms = ema(s.render_ms, ms(pic.decoded, presented));
+        s.render_ms = ema(s.render_ms, ms(pic.decoded, submitted));
+        s.present_wait_ms = ema(s.present_wait_ms, ms(submitted, presented));
+        s.surface_wait_ms = ema(s.surface_wait_ms, surface_wait);
         if let Some(sess) = &s.session {
             let h = &sess.handle;
             h.send(Command::FrameMetadata(FrameMetadata {
@@ -871,6 +884,7 @@ impl App {
         self.settings.save(&self.paths.settings());
         self.shared.set_deadzone(self.settings.deadzone);
         self.shared.set_dedup(self.settings.dedup);
+        self.shared.set_present_fps(self.settings.present_fps);
         if let Some(session) = self.stream.as_ref().and_then(|s| s.session.as_ref()) {
             session
                 .handle
@@ -1098,21 +1112,39 @@ impl App {
                 StreamEvent::Stats(n) => {
                     s.net = n;
                     s.stats_ticks += 1;
+                    tracing::debug!(
+                        presented_fps = s.fps,
+                        stream_fps = format!("{:.1}", s.decode.stream_fps),
+                        source_fps = format!("{:.1}", s.decode.source_fps),
+                        target_fps = s.decode.target_fps,
+                        distance_p50 = format!("{:.2}", s.decode.distance_p50),
+                        distance_p95 = format!("{:.2}", s.decode.distance_p95),
+                        duplicate_threshold = format!("{:.2}", s.decode.duplicate_threshold),
+                        "duplicate cadence"
+                    );
                     if s.stats_ticks % 5 == 0 {
                         tracing::info!(
-                            fps = s.fps,
+                            presented_fps = s.fps,
+                            stream_fps = format!("{:.0}", s.decode.stream_fps),
+                            source_fps = format!("{:.0}", s.decode.source_fps),
+                            target_fps = s.decode.target_fps,
                             latency_ms = format!("{:.1}", s.latency_ms),
-                            net_ms = format!("{:.1}", s.queue_ms),
+                            queue_ms = format!("{:.1}", s.queue_ms),
                             decode_ms = format!("{:.1}", s.decode.decode_ms_avg),
                             render_ms = format!("{:.1}", s.render_ms),
+                            present_wait_ms = format!("{:.1}", s.present_wait_ms),
+                            surface_wait_ms = format!("{:.1}", s.surface_wait_ms),
                             buffer_ms = format!("{:.0}", s.net.buffer_ms),
                             mbps = format!("{:.1}", s.net.video_kbps / 1000.0),
                             decoded = s.decode.decoded_frames,
                             skipped = s.decode.skipped_frames,
                             zero_copy = s.decode.zero_copy,
-                            source_fps = format!("{:.0}", s.decode.source_fps),
                             duplicates = format!("{:.0}%", s.decode.duplicate_ratio * 100.0),
                             dedup_skipped = s.decode.dedup_skipped,
+                            distance_p50 = format!("{:.2}", s.decode.distance_p50),
+                            distance_p95 = format!("{:.2}", s.decode.distance_p95),
+                            duplicate_threshold = format!("{:.2}", s.decode.duplicate_threshold),
+                            target_skipped = s.decode.target_skipped,
                             "stream stats"
                         );
                     }

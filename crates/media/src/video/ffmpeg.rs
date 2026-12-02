@@ -31,6 +31,7 @@ pub struct VideoDecoder {
     pad: Vec<u8>,
     pool: BufferPool,
     consecutive_errors: u32,
+    dmabuf_failure_logged: bool,
 }
 
 unsafe impl Send for VideoDecoder {}
@@ -111,6 +112,7 @@ impl VideoDecoder {
                 pad: Vec::with_capacity(512 * 1024),
                 pool: BufferPool::default(),
                 consecutive_errors: 0,
+                dmabuf_failure_logged: false,
             };
             (*ctx).flags |= ff::AV_CODEC_FLAG_LOW_DELAY as i32;
             (*ctx).flags2 |= ff::AV_CODEC_FLAG2_FAST;
@@ -244,6 +246,14 @@ impl VideoDecoder {
         self.consecutive_errors
     }
 
+    fn note_dmabuf_failure(&mut self, reason: &str) {
+        super::set_dmabuf_supported(false);
+        if !self.dmabuf_failure_logged {
+            tracing::warn!(reason, "DMA-BUF decode path disabled; using CPU transfer");
+            self.dmabuf_failure_logged = true;
+        }
+    }
+
     unsafe fn extract_dmabuf(
         &mut self,
         src: *mut ff::AVFrame,
@@ -253,10 +263,15 @@ impl VideoDecoder {
             (*self.drm_frame).format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
             let ret = ff::av_hwframe_map(self.drm_frame, src, ff::AV_HWFRAME_MAP_READ as i32);
             if ret < 0 {
+                self.note_dmabuf_failure(&format!(
+                    "av_hwframe_map(VAAPI->DRM_PRIME) failed: {}",
+                    av_err(ret)
+                ));
                 return Ok(None);
             }
             let desc = (*self.drm_frame).data[0] as *const ff::AVDRMFrameDescriptor;
             if desc.is_null() || (*desc).nb_layers != 1 {
+                self.note_dmabuf_failure("DRM frame has no single layer");
                 ff::av_frame_unref(self.drm_frame);
                 return Ok(None);
             }
@@ -266,6 +281,10 @@ impl VideoDecoder {
             } else if layer.format == DRM_FORMAT_YUV420 {
                 PixelLayout::Yuv420p
             } else {
+                self.note_dmabuf_failure(&format!(
+                    "DRM layer format 0x{:x} is not NV12/YUV420",
+                    layer.format
+                ));
                 ff::av_frame_unref(self.drm_frame);
                 return Ok(None);
             };
@@ -274,6 +293,7 @@ impl VideoDecoder {
                 PixelLayout::Yuv420p => 3,
             };
             if layer.nb_planes < count {
+                self.note_dmabuf_failure("DRM layer has too few planes");
                 ff::av_frame_unref(self.drm_frame);
                 return Ok(None);
             }
@@ -284,12 +304,14 @@ impl VideoDecoder {
             for (i, plane) in layer.planes.iter().take(count as usize).enumerate() {
                 let plane = *plane;
                 if plane.object_index < 0 || plane.object_index >= (*desc).nb_objects {
+                    self.note_dmabuf_failure("DRM plane object index is invalid");
                     ff::av_frame_unref(self.drm_frame);
                     return Ok(None);
                 }
                 let object = &(*desc).objects[plane.object_index as usize];
                 let fd = libc::dup(object.fd);
                 if fd < 0 {
+                    self.note_dmabuf_failure("dup(DRM plane fd) failed");
                     ff::av_frame_unref(self.drm_frame);
                     return Ok(None);
                 }

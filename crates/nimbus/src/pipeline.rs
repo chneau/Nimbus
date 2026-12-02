@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nimbus_media::audio::{CHANNELS, OpusDecoder, SAMPLE_RATE};
-use nimbus_media::video::{VideoDecoder, VideoFrame};
+use nimbus_media::video::{FrameSignature, VideoDecoder, VideoFrame};
 use parking_lot::Mutex;
 use xcloud::stream::{Command, EncodedAudioPacket, EncodedVideoFrame};
 
@@ -15,6 +15,9 @@ use crate::shared::Shared;
 const KEYFRAME_WAIT: Duration = Duration::from_millis(700);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(250);
 const STALL_RESET: Duration = Duration::from_secs(3);
+const DUPLICATE_ENTER: f32 = 0.10;
+const DUPLICATE_EXIT: f32 = 0.25;
+const TARGET_TOLERANCE: Duration = Duration::from_millis(2);
 
 pub struct DecodedPicture {
     pub frame: VideoFrame,
@@ -39,6 +42,11 @@ pub struct DecodeStats {
     pub source_fps: f32,
     pub duplicate_ratio: f32,
     pub dedup_skipped: u64,
+    pub distance_p50: f32,
+    pub distance_p95: f32,
+    pub duplicate_threshold: f32,
+    pub target_fps: u32,
+    pub target_skipped: u64,
 }
 
 #[derive(Default)]
@@ -127,8 +135,13 @@ fn video_thread(
     let mut last_output = Instant::now();
     let mut last_reset: Option<Instant> = None;
     let mut avg = 0f32;
-    let mut last_fingerprint: Option<u64> = None;
+    let mut last_signature: Option<FrameSignature> = None;
+    let mut last_dimensions = None;
+    let mut last_was_duplicate = false;
     let mut samples: VecDeque<(Instant, bool)> = VecDeque::new();
+    let mut distances: VecDeque<(Instant, f32)> = VecDeque::new();
+    let mut target_next: Option<Instant> = None;
+    let mut target_fps = 0u32;
 
     loop {
         let f = match rx.recv_timeout(Duration::from_millis(250)) {
@@ -189,15 +202,37 @@ fn video_thread(
                 } else {
                     avg * 0.95 + ms * 0.05
                 };
-                let fingerprint = frame.fingerprint();
-                let duplicate = fingerprint.is_some() && fingerprint == last_fingerprint;
-                last_fingerprint = fingerprint;
+                let dimensions = (frame.width, frame.height);
+                if last_dimensions != Some(dimensions) {
+                    last_signature = None;
+                    last_was_duplicate = false;
+                    last_dimensions = Some(dimensions);
+                }
+                let signature = frame.fingerprint();
+                let distance = match (signature, last_signature) {
+                    (Some(current), Some(previous)) => Some(current.distance(previous)),
+                    _ => None,
+                };
+                let threshold = if last_was_duplicate {
+                    DUPLICATE_EXIT
+                } else {
+                    DUPLICATE_ENTER
+                };
+                let duplicate = distance.is_some_and(|d| d <= threshold);
+                last_signature = signature;
+                last_was_duplicate = duplicate;
                 samples.push_back((decoded, duplicate));
+                if let Some(distance) = distance {
+                    distances.push_back((decoded, distance));
+                }
                 let cutoff = decoded
                     .checked_sub(Duration::from_secs(2))
                     .unwrap_or(decoded);
                 while samples.front().is_some_and(|(t, _)| *t < cutoff) {
                     samples.pop_front();
+                }
+                while distances.front().is_some_and(|(t, _)| *t < cutoff) {
+                    distances.pop_front();
                 }
                 let sample_count = samples.len();
                 let duplicates = samples.iter().filter(|(_, d)| *d).count();
@@ -212,6 +247,52 @@ fn video_thread(
                 } else {
                     0.0
                 };
+                let mut distance_values = [0f32; 256];
+                let distance_count = distances.len().min(distance_values.len());
+                for (slot, (_, distance)) in distance_values.iter_mut().zip(
+                    distances
+                        .iter()
+                        .skip(distances.len().saturating_sub(distance_count)),
+                ) {
+                    *slot = *distance;
+                }
+                distance_values[..distance_count].sort_unstable_by(f32::total_cmp);
+                let distance_at = |q: f32| {
+                    if distance_count == 0 {
+                        0.0
+                    } else {
+                        distance_values[((distance_count - 1) as f32 * q) as usize]
+                    }
+                };
+                let duplicate_ratio = if sample_count > 0 {
+                    duplicates as f32 / sample_count as f32
+                } else {
+                    0.0
+                };
+                let source_fps = stream_fps * (1.0 - duplicate_ratio);
+                let present_target = shared.present_fps();
+                if target_fps != present_target {
+                    target_fps = present_target;
+                    target_next = None;
+                }
+                let target_skipped = if duplicate && shared.dedup() {
+                    false
+                } else if target_fps > 0 && target_fps as f32 + 1.0 < source_fps {
+                    let interval = Duration::from_secs_f64(1.0 / target_fps as f64);
+                    let mut next = target_next.unwrap_or(decoded);
+                    if decoded + TARGET_TOLERANCE < next {
+                        true
+                    } else {
+                        while next <= decoded + TARGET_TOLERANCE {
+                            next += interval;
+                        }
+                        target_next = Some(next);
+                        false
+                    }
+                } else {
+                    target_next = None;
+                    false
+                };
                 {
                     let mut s = stats.lock();
                     s.decoded_frames += 1;
@@ -221,17 +302,23 @@ fn video_thread(
                     s.height = frame.height;
                     s.zero_copy = frame.is_zero_copy();
                     s.stream_fps = stream_fps;
-                    s.duplicate_ratio = if sample_count > 0 {
-                        duplicates as f32 / sample_count as f32
-                    } else {
-                        0.0
-                    };
-                    s.source_fps = stream_fps * (1.0 - s.duplicate_ratio);
+                    s.duplicate_ratio = duplicate_ratio;
+                    s.source_fps = source_fps;
+                    s.distance_p50 = distance_at(0.50);
+                    s.distance_p95 = distance_at(0.95);
+                    s.duplicate_threshold = threshold;
+                    s.target_fps = target_fps;
                     if duplicate && shared.dedup() {
                         s.dedup_skipped += 1;
                     }
+                    if target_skipped {
+                        s.target_skipped += 1;
+                    }
                 }
                 if duplicate && shared.dedup() {
+                    continue;
+                }
+                if target_skipped {
                     continue;
                 }
                 let replaced = mailbox.put(DecodedPicture {
