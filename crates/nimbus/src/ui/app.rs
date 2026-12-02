@@ -219,6 +219,7 @@ pub struct ActiveStream {
     pub audio_stats: AudioStatsSnapshot,
     pub ready: bool,
     pub menu_open: bool,
+    pub settings_open: bool,
     pub dialog: Option<Dialog>,
     pub confirm_disconnect: bool,
     present_times: VecDeque<Instant>,
@@ -832,6 +833,7 @@ impl App {
             audio_stats: AudioStatsSnapshot::default(),
             ready: false,
             menu_open: false,
+            settings_open: false,
             dialog: None,
             confirm_disconnect: false,
             present_times: VecDeque::new(),
@@ -1224,6 +1226,7 @@ impl App {
     pub fn toggle_menu(&mut self) {
         if let Some(s) = self.stream.as_mut() {
             s.menu_open = !s.menu_open;
+            s.settings_open = false;
             s.confirm_disconnect = false;
             self.shared
                 .menu_open
@@ -1231,6 +1234,13 @@ impl App {
             let _ = self.main_tx.send(MainMsg::ShowCursor(s.menu_open));
             self.request_focus_reset = true;
         }
+    }
+
+    pub fn close_stream_settings(&mut self) {
+        if let Some(s) = self.stream.as_mut() {
+            s.settings_open = false;
+        }
+        self.request_focus_reset = true;
     }
 
     pub fn answer_dialog(&mut self, index: usize) {
@@ -1367,7 +1377,12 @@ impl App {
                 true
             }
             (Screen::Streaming, NavAction::Back) => {
-                if self.stream.as_ref().is_some_and(|s| s.dialog.is_none()) {
+                if let Some(s) = self.stream.as_ref()
+                    && s.dialog.is_none()
+                    && s.settings_open
+                {
+                    self.close_stream_settings();
+                } else if self.stream.as_ref().is_some_and(|s| s.dialog.is_none()) {
                     self.toggle_menu();
                 }
                 true

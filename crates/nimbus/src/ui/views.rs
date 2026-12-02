@@ -15,6 +15,7 @@ use crate::shared::MainMsg;
 use crate::update::{self, UpdateState};
 
 pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
+    let focus_reset_at_start = app.request_focus_reset;
     let focus_moved = !app.pending_focus_moves.is_empty();
     if app.request_focus_reset {
         app.focus_follow_frames = app.focus_follow_frames.max(2);
@@ -51,7 +52,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
     toast(app, ui);
     if app.request_focus_reset {
         app.focus_reset_frames += 1;
-        if ui.ctx().memory(|m| m.focused().is_some()) || app.focus_reset_frames > 600 {
+        if focus_reset_at_start
+            && (ui.ctx().memory(|m| m.focused().is_some()) || app.focus_reset_frames > 600)
+        {
             app.request_focus_reset = false;
         }
     }
@@ -139,8 +142,40 @@ fn mask_scroll_edges_at<R>(
     }
 }
 
+fn settings_rows_id() -> egui::Id {
+    egui::Id::unique("nimbus_settings_rows")
+}
+
+fn clear_settings_rows(ui: &Ui) {
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(settings_rows_id(), Vec::<egui::Rect>::new()));
+}
+
+fn record_settings_row(ui: &Ui, rect: egui::Rect) {
+    ui.ctx().data_mut(|d| {
+        let mut rows = d
+            .get_temp::<Vec<egui::Rect>>(settings_rows_id())
+            .unwrap_or_default();
+        rows.push(rect);
+        d.insert_temp(settings_rows_id(), rows);
+    });
+}
+
+fn settings_mask(ui: &Ui, bottom: f32, default: f32) -> f32 {
+    let rows = ui.ctx().data(|d| {
+        d.get_temp::<Vec<egui::Rect>>(settings_rows_id())
+            .unwrap_or_default()
+    });
+    let cutoff = bottom - default;
+    rows.iter()
+        .filter(|row| row.top() < cutoff && row.bottom() > cutoff)
+        .map(|row| (bottom - row.top()).min(default * 4.0))
+        .fold(default, f32::max)
+}
+
 fn focus_button(ui: &mut Ui, text: &str) -> egui::Response {
     let resp = ui.button(text);
+    record_settings_row(ui, resp.rect);
     focus_scroll(ui, &resp);
     resp
 }
@@ -151,6 +186,7 @@ fn big_button(ui: &mut Ui, text: &str) -> egui::Response {
             .min_size(vec2(260.0, 48.0))
             .corner_radius(10.0),
     );
+    record_settings_row(ui, resp.rect);
     focus_scroll(ui, &resp);
     if resp.has_focus() {
         paint_focus_ring(ui.painter(), resp.rect, 10.0);
@@ -368,7 +404,8 @@ fn home(app: &mut App, ui: &mut Ui) {
 }
 
 fn section_title(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(24.0).strong());
+    let title = ui.label(RichText::new(text).size(24.0).strong());
+    record_settings_row(ui, title.rect);
     ui.add_space(6.0);
 }
 
@@ -740,7 +777,7 @@ fn choice_focus<T: PartialEq + Copy>(
     focus_selected: bool,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
+    let response = ui.horizontal_wrapped(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(220.0, 36.0), Sense::hover());
         ui.painter().text(
             rect.left_center(),
@@ -766,10 +803,12 @@ fn choice_focus<T: PartialEq + Copy>(
             }
         }
     });
+    record_settings_row(ui, response.response.rect);
     changed
 }
 
 fn settings(app: &mut App, ui: &mut Ui) {
+    clear_settings_rows(ui);
     let mut changed = false;
     let mut region_changed = false;
     let mut sign_out = false;
@@ -1139,7 +1178,17 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 .color(TEXT_DIM),
             );
         });
-    mask_scroll_edges(ui, &settings_scroll, Color32::BLACK);
+    let bottom = ui
+        .max_rect()
+        .bottom()
+        .max(settings_scroll.inner_rect.bottom());
+    mask_scroll_edges_at(
+        ui,
+        &settings_scroll,
+        Color32::BLACK,
+        bottom,
+        settings_mask(ui, bottom, scroll_bottom_margin(ui)),
+    );
     if let Some(url) = open_release {
         let _ = webbrowser::open(&url);
     }
@@ -1249,6 +1298,42 @@ fn connecting(app: &mut App, ui: &mut Ui) {
     }
 }
 
+fn settings_overlay(app: &mut App, ctx: &egui::Context, screen: egui::Rect) {
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+        screen,
+        0.0,
+        Color32::from_black_alpha(160),
+    );
+    egui::Area::new(egui::Id::unique("stream-settings"))
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let width = (screen.width() * 0.86).clamp(520.0, 1040.0);
+            let height = (screen.height() * 0.84).clamp(420.0, 700.0);
+            Frame::new()
+                .fill(Color32::from_rgb(24, 27, 26))
+                .corner_radius(18.0)
+                .inner_margin(Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2(width, height));
+                    ui.set_max_size(vec2(width, height));
+                    ui.horizontal(|ui| {
+                        let back = ui.add(egui::Button::new("Back").min_size(vec2(100.0, 36.0)));
+                        focus_scroll(ui, &back);
+                        if app.request_focus_reset {
+                            back.request_focus();
+                        }
+                        if back.clicked() {
+                            app.close_stream_settings();
+                        }
+                        ui.label(RichText::new("Settings").size(24.0).strong());
+                    });
+                    ui.separator();
+                    settings(app, ui);
+                });
+        });
+}
+
 fn streaming(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let Some(s) = app.stream.as_ref() else { return };
@@ -1291,8 +1376,16 @@ fn streaming(app: &mut App, ui: &mut Ui) {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
-    if app.settings.show_stats {
+    let settings_open = app
+        .stream
+        .as_ref()
+        .is_some_and(|s| s.settings_open && s.dialog.is_none());
+    if app.settings.show_stats && !settings_open {
         stats_overlay(app, &ctx);
+    }
+    if settings_open {
+        settings_overlay(app, &ctx, screen);
+        return;
     }
 
     let mut action: Option<&'static str> = None;
@@ -1379,6 +1472,9 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             if resume.clicked() {
                                 action = Some("resume");
                             }
+                            if big_button(ui, "Settings").clicked() {
+                                action = Some("settings");
+                            }
                             if big_button(ui, "Xbox button").clicked() {
                                 action = Some("nexus");
                             }
@@ -1450,23 +1546,19 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             }
                         });
                         };
-                        if screen.height() < 700.0 {
-                            let menu_scroll = egui::ScrollArea::vertical()
-                                .max_height((screen.height() - 64.0).max(260.0))
-                                .auto_shrink([true, true])
-                                .show(ui, |ui| menu_body(ui));
-                            let bottom = screen.bottom() - 28.0;
-                            let mask = 172.0 / ui.pixels_per_point();
-                            mask_scroll_edges_at(
-                                ui,
-                                &menu_scroll,
-                                Color32::from_rgb(24, 27, 26),
-                                bottom,
-                                mask,
-                            );
-                        } else {
-                            menu_body(ui);
-                        }
+                        let menu_scroll = egui::ScrollArea::vertical()
+                            .max_height((screen.height() - 64.0).max(260.0))
+                            .auto_shrink([true, true])
+                            .show(ui, |ui| menu_body(ui));
+                        let bottom = screen.bottom() - 28.0;
+                        let mask = 172.0 / ui.pixels_per_point();
+                        mask_scroll_edges_at(
+                            ui,
+                            &menu_scroll,
+                            Color32::from_rgb(24, 27, 26),
+                            bottom,
+                            mask,
+                        );
                     });
             });
     }
@@ -1497,6 +1589,13 @@ fn streaming(app: &mut App, ui: &mut Ui) {
         Some("nexus") => {
             app.toggle_menu();
             let _ = app.main_tx.send(MainMsg::PressNexus);
+        }
+        Some("settings") => {
+            if let Some(s) = app.stream.as_mut() {
+                s.settings_open = true;
+                s.confirm_disconnect = false;
+            }
+            app.request_focus_reset = true;
         }
         Some("stats") => app.settings.show_stats = !app.settings.show_stats,
         Some("fullscreen") => {
