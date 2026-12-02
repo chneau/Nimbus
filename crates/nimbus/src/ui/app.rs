@@ -23,6 +23,8 @@ use crate::shared::{MainMsg, MainTx, NavAction, Shared};
 use crate::ui::images::Images;
 use crate::update::{self, Release, UpdateState};
 
+const VIDEO_QUEUE_CAPACITY: usize = 8;
+
 pub enum Load<T> {
     NotLoaded,
     Loading,
@@ -686,7 +688,7 @@ impl App {
         let attempt = self.recovery.as_ref().map_or(0, |r| r.attempt);
         let id = self.next_stream_id;
         self.next_stream_id += 1;
-        let (video_tx, video_rx) = bounded(4);
+        let (video_tx, video_rx) = bounded(VIDEO_QUEUE_CAPACITY);
         let (audio_tx, audio_rx) = bounded(64);
         let (events_tx, events_rx) = unbounded();
         let video = VideoPipeline::spawn(
@@ -1625,6 +1627,11 @@ impl App {
                             decoded = s.decode.decoded_frames,
                             skipped = s.decode.skipped_frames,
                             zero_copy = s.decode.zero_copy,
+                            video_queue_high_water = s.net.video_queue_high_water,
+                            video_queue_full_events = s.net.video_queue_full_events,
+                            video_queue_stalls = s.net.video_queue_stalls,
+                            video_queue_keyframe_requests = s.net.video_queue_keyframe_requests,
+                            keyframe_requests = s.net.keyframe_requests,
                             "stream stats"
                         );
                     }
@@ -1645,6 +1652,11 @@ impl App {
                             skipped = s.decode.skipped_frames,
                             zero_copy = s.decode.zero_copy,
                             target_skipped = s.decode.target_skipped,
+                            video_queue_high_water = s.net.video_queue_high_water,
+                            video_queue_full_events = s.net.video_queue_full_events,
+                            video_queue_stalls = s.net.video_queue_stalls,
+                            video_queue_keyframe_requests = s.net.video_queue_keyframe_requests,
+                            keyframe_requests = s.net.keyframe_requests,
                             input_latency_ms = format!("{:.2}", s.net.input_latency_ms),
                             input_latency_avg_ms = format!("{:.2}", s.net.input_latency_avg_ms),
                             input_latency_max_ms = format!("{:.2}", s.net.input_latency_max_ms),

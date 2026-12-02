@@ -1650,6 +1650,14 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
         ),
         format!("buffer  {:.0} ms", n.buffer_ms),
         format!(
+            "video q  high-water {} · full {} · stalls {} · queue-kf {} · keyframes {}",
+            n.video_queue_high_water,
+            n.video_queue_full_events,
+            n.video_queue_stalls,
+            n.video_queue_keyframe_requests,
+            n.keyframe_requests
+        ),
+        format!(
             "input   {:.2}/{:.2}/{:.2} ms last/avg/max · n={}",
             n.input_latency_ms, n.input_latency_avg_ms, n.input_latency_max_ms, n.input_samples
         ),

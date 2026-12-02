@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
@@ -84,6 +84,7 @@ pub struct Renderer {
 
     egui: egui_wgpu::Renderer,
     screenshot: Option<std::path::PathBuf>,
+    last_slow_upload: Option<Instant>,
     #[cfg(target_os = "macos")]
     metal_cache: Option<nimbus_media::video::videotoolbox::MetalTextureCache>,
     #[cfg(target_os = "macos")]
@@ -501,6 +502,7 @@ impl Renderer {
             pool: Default::default(),
             egui,
             screenshot: None,
+            last_slow_upload: None,
         })
     }
 
@@ -896,6 +898,14 @@ impl Renderer {
     }
 
     pub fn upload(&mut self, frame: &VideoFrame, sharpness: f32) {
+        let started = Instant::now();
+        let stage = match &frame.image {
+            FrameImage::Cpu(_) => "upload",
+            #[cfg(target_os = "linux")]
+            FrameImage::DmaBuf(_) => "dmabuf import",
+            #[cfg(target_os = "macos")]
+            FrameImage::PixelBuffer(_) => "zero-copy upload",
+        };
         match &frame.image {
             FrameImage::Cpu(img) => self.upload_cpu(img, frame.width, frame.height),
             #[cfg(target_os = "linux")]
@@ -915,6 +925,22 @@ impl Renderer {
                     self.upload_cpu(&img, frame.width, frame.height);
                 }
             }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        if elapsed_ms >= 25.0
+            && self
+                .last_slow_upload
+                .is_none_or(|t| started.duration_since(t) >= Duration::from_secs(1))
+        {
+            tracing::warn!(
+                stage,
+                ms = elapsed_ms,
+                width = frame.width,
+                height = frame.height,
+                zero_copy = frame.is_zero_copy(),
+                "video consumer stage slow"
+            );
+            self.last_slow_upload = Some(started);
         }
         let params = VideoParams {
             texel: [1.0 / frame.width as f32, 1.0 / frame.height as f32],

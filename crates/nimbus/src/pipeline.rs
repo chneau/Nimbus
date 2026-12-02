@@ -143,13 +143,13 @@ fn video_thread(
         return;
     };
     stats.lock().backend = dec.backend();
-
     let mut have_decoded = false;
     let mut waiting_for_keyframe: Option<Instant> = None;
     let mut last_keyframe_request: Option<Instant> = None;
     let mut last_output = Instant::now();
     let mut last_reset: Option<Instant> = None;
     let mut avg = 0f32;
+    let mut last_slow_stage = Instant::now();
     let mut samples: VecDeque<Instant> = VecDeque::new();
     let mut target_next: Option<Instant> = None;
     let mut target_fps = 0u32;
@@ -208,6 +208,17 @@ fn video_thread(
                 let decoded = Instant::now();
                 last_output = decoded;
                 let ms = decoded.duration_since(decode_start).as_secs_f32() * 1000.0;
+                if ms >= 25.0 && decoded.duration_since(last_slow_stage) >= Duration::from_secs(1) {
+                    tracing::warn!(
+                        stage = "avcodec_send/receive",
+                        ms,
+                        width = frame.width,
+                        height = frame.height,
+                        backend = dec.backend(),
+                        "video consumer stage slow"
+                    );
+                    last_slow_stage = decoded;
+                }
                 avg = if avg == 0.0 {
                     ms
                 } else {

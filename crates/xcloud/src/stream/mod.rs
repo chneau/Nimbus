@@ -44,6 +44,11 @@ pub struct NetworkStats {
     pub input_samples: u64,
     pub input_coalesced: u64,
     pub input_dropped: u64,
+    pub video_queue_high_water: usize,
+    pub video_queue_full_events: u64,
+    pub video_queue_stalls: u64,
+    pub video_queue_keyframe_requests: u64,
+    pub keyframe_requests: u64,
     pub candidate: Option<String>,
 }
 

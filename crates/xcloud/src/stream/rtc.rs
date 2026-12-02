@@ -293,8 +293,13 @@ impl PlayoutBuffer {
         }
     }
 
-    fn clear(&mut self) {
-        self.queue.clear();
+    fn take_keyframe(&mut self) -> Option<QueuedVideo> {
+        let index = self.queue.iter().position(|q| q.frame.keyframe)?;
+        let mut keyframe = None;
+        for _ in 0..=index {
+            keyframe = self.queue.pop_front();
+        }
+        keyframe
     }
 
     fn take_keyframe_needed(&mut self) -> bool {
@@ -431,6 +436,9 @@ struct Driver {
     connected_at: Option<Instant>,
     last_video: Instant,
     video_waiting_keyframe: Option<Instant>,
+    video_queue_blocked: bool,
+    video_queue_keyframe_requested: bool,
+    video_queue_stalled_at: Option<Instant>,
     playout: PlayoutBuffer,
 
     encoder: InputEncoder,
@@ -483,6 +491,9 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         connected_at: None,
         last_video: epoch,
         video_waiting_keyframe: None,
+        video_queue_blocked: false,
+        video_queue_keyframe_requested: false,
+        video_queue_stalled_at: None,
         playout: PlayoutBuffer::new(init.playout_ms),
         encoder: InputEncoder::with_version(init.input_version),
         pads: [None; MAX_GAMEPADS],
@@ -747,7 +758,9 @@ impl Driver {
                     self.pending_keys.extend(k);
                     input_changed = true;
                 }
-                Command::RequestKeyframe => self.request_keyframe(false),
+                Command::RequestKeyframe => {
+                    self.request_keyframe(false);
+                }
                 Command::SetPlayout(ms) => {
                     self.playout.set_target(ms, Instant::now());
                     self.stats.buffer_ms = self.playout.buffer_ms();
@@ -879,16 +892,17 @@ impl Driver {
         }
     }
 
-    fn request_keyframe(&mut self, force: bool) {
+    fn request_keyframe(&mut self, force: bool) -> bool {
         let now = Instant::now();
         if !force
             && self
                 .last_keyframe_request
                 .is_some_and(|t| now.duration_since(t) < KEYFRAME_REQUEST_MIN_INTERVAL)
         {
-            return;
+            return false;
         }
         self.last_keyframe_request = Some(now);
+        self.stats.keyframe_requests += 1;
         tracing::debug!("requesting keyframe");
         if let Some(rx) = self.rtc.direct_api().stream_rx_by_mid(self.video_mid, None) {
             rx.request_keyframe(KeyframeRequestKind::Pli);
@@ -900,13 +914,92 @@ impl Driver {
                 messages::control_keyframe_request(false).into_bytes(),
             );
         }
+        true
+    }
+
+    fn note_video_queue_depth(&mut self) {
+        let depth = self.sinks.video.len();
+        self.stats.video_queue_high_water = self.stats.video_queue_high_water.max(depth);
+    }
+
+    fn begin_video_queue_stall(&mut self, now: Instant, reason: &'static str) {
+        if self.video_queue_blocked {
+            return;
+        }
+        self.video_queue_blocked = true;
+        self.video_queue_keyframe_requested = false;
+        self.video_queue_stalled_at = Some(now);
+        self.stats.video_queue_stalls += 1;
+        self.note_video_queue_depth();
+        tracing::warn!(
+            queue = self.sinks.video.len(),
+            capacity = self.sinks.video.capacity().unwrap_or(0),
+            reason,
+            "video queue stalled; pausing video feed"
+        );
+    }
+
+    fn flush_blocked_video(&mut self, now: Instant) {
+        self.note_video_queue_depth();
+        if !self.sinks.video.is_empty() {
+            return;
+        }
+        if self.video_queue_keyframe_requested
+            && self
+                .video_queue_stalled_at
+                .is_some_and(|t| now.duration_since(t) >= VIDEO_KEYFRAME_WAIT)
+        {
+            self.video_queue_blocked = false;
+            self.video_queue_keyframe_requested = false;
+            self.video_queue_stalled_at = None;
+            tracing::warn!("video queue stall timed out; resuming without a keyframe");
+            return;
+        }
+        if let Some(queued) = self.playout.take_keyframe() {
+            match self.sinks.video.try_send(queued.frame) {
+                Ok(()) => {
+                    self.note_video_queue_depth();
+                    self.video_queue_blocked = false;
+                    self.video_queue_keyframe_requested = false;
+                    self.video_queue_stalled_at = None;
+                    self.video_waiting_keyframe = None;
+                    tracing::info!(
+                        full_events = self.stats.video_queue_full_events,
+                        keyframe_requests = self.stats.keyframe_requests,
+                        "video queue recovered; keyframe resumed"
+                    );
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.stats.video_queue_full_events += 1;
+                    self.note_video_queue_depth();
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.fail("The video pipeline stopped");
+                }
+            }
+            return;
+        }
+        if !self.video_queue_keyframe_requested && self.request_keyframe(false) {
+            self.video_queue_keyframe_requested = true;
+            self.video_queue_stalled_at = Some(now);
+            self.stats.video_queue_keyframe_requests += 1;
+            tracing::info!(
+                queue = self.sinks.video.len(),
+                "video queue drained; requesting one keyframe"
+            );
+        }
     }
 
     fn flush_video(&mut self, now: Instant) {
-        if self.playout.take_keyframe_needed() {
+        let playout_overflow = self.playout.take_keyframe_needed();
+        if playout_overflow && !self.video_queue_blocked {
             tracing::warn!("playout overflow; requesting keyframe");
             self.video_waiting_keyframe = Some(now);
-            self.request_keyframe(true);
+            self.request_keyframe(false);
+        }
+        if self.video_queue_blocked {
+            self.flush_blocked_video(now);
+            return;
         }
         while let Some(queued) = self.playout.pop_due(now) {
             let frame = queued.frame;
@@ -917,14 +1010,10 @@ impl Driver {
                 self.video_waiting_keyframe = None;
             }
             match self.sinks.video.try_send(frame) {
-                Ok(()) => {}
+                Ok(()) => self.note_video_queue_depth(),
                 Err(TrySendError::Full(_)) => {
-                    if self.video_waiting_keyframe.is_none() {
-                        self.video_waiting_keyframe = Some(now);
-                        tracing::warn!("video queue full; waiting for keyframe");
-                        self.request_keyframe(true);
-                    }
-                    self.playout.clear();
+                    self.stats.video_queue_full_events += 1;
+                    self.begin_video_queue_stall(now, "full");
                     break;
                 }
                 Err(TrySendError::Disconnected(_)) => {
