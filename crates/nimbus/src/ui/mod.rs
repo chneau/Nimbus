@@ -15,6 +15,9 @@ use crate::render::Renderer;
 use crate::settings::{Paths, Settings};
 use crate::shared::{MainMsg, MainTx, NavAction, Shared, UiInput, UiMsg};
 
+/// Menus only need a low-rate clock; input always wakes the loop immediately.
+const MENU_REPAINT: Duration = Duration::from_millis(500);
+
 pub struct UiInit {
     pub instance: wgpu::Instance,
     pub surface: wgpu::Surface<'static>,
@@ -29,15 +32,16 @@ pub struct UiInit {
     pub paths: Paths,
 }
 
-fn convert(input: UiInput, modifiers: &mut Modifiers) -> Option<Event> {
+fn convert(input: UiInput, modifiers: &mut Modifiers, ui_scale: f32) -> Option<Event> {
+    let ui_scale = ui_scale.max(0.1);
     Some(match input {
-        UiInput::PointerMoved(p) => Event::PointerMoved(p),
+        UiInput::PointerMoved(p) => Event::PointerMoved(p / ui_scale),
         UiInput::PointerButton {
             pos,
             button,
             pressed,
         } => Event::PointerButton {
-            pos,
+            pos: pos / ui_scale,
             button,
             pressed,
             modifiers: *modifiers,
@@ -45,7 +49,11 @@ fn convert(input: UiInput, modifiers: &mut Modifiers) -> Option<Event> {
         UiInput::PointerGone => Event::PointerGone,
         UiInput::Scroll { delta, unit } => Event::MouseWheel {
             unit,
-            delta,
+            delta: if matches!(unit, egui::MouseWheelUnit::Point) {
+                delta / ui_scale
+            } else {
+                delta
+            },
             phase: TouchPhase::Move,
             source: MouseWheelSource::Unknown,
             modifiers: *modifiers,
@@ -122,8 +130,12 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
     let ctx = egui::Context::default();
     style::apply(&ctx);
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.set_zoom_factor(init.settings.ui_scale);
+    style::set_reduce_motion(&ctx, init.settings.reduce_motion);
 
     let display_hz = init.display_hz;
+    let initial_ui_scale = init.settings.ui_scale;
+    let initial_reduce_motion = init.settings.reduce_motion;
     let mut app = App::new(
         init.paths,
         init.settings,
@@ -141,6 +153,8 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
 
     let ui_rx = init.ui_rx;
     let mut scale = init.scale.max(0.5);
+    let mut ui_scale = initial_ui_scale;
+    let mut reduce_motion = initial_reduce_motion;
     let start = Instant::now();
     let mut events: Vec<Event> = Vec::new();
     let mut modifiers = Modifiers::default();
@@ -167,7 +181,7 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             .unwrap_or(Duration::from_secs(3600));
         if app.stream.is_some() {
             timeout = timeout.min(if menu_open {
-                Duration::from_millis(500)
+                MENU_REPAINT
             } else {
                 Duration::from_millis(20)
             });
@@ -189,7 +203,7 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         for m in msgs {
             match m {
                 UiMsg::Input(i) => {
-                    if let Some(e) = convert(i, &mut modifiers) {
+                    if let Some(e) = convert(i, &mut modifiers, ui_scale) {
                         events.push(e);
                     }
                 }
@@ -294,11 +308,22 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         }
         let navs_pending = !navs.is_empty();
 
+        let wanted_scale = app.settings.ui_scale;
+        if (wanted_scale - ui_scale).abs() > 0.001 {
+            ui_scale = wanted_scale;
+            ctx.set_zoom_factor(ui_scale);
+        }
+        let wanted_motion = app.settings.reduce_motion;
+        if wanted_motion != reduce_motion {
+            reduce_motion = wanted_motion;
+            style::set_reduce_motion(&ctx, reduce_motion);
+        }
+
         let (w, h) = renderer.size();
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(w as f32 / scale, h as f32 / scale),
+                egui::vec2(w as f32 / (scale * ui_scale), h as f32 / (scale * ui_scale)),
             )),
             time: Some(start.elapsed().as_secs_f64()),
             events: std::mem::take(&mut events),

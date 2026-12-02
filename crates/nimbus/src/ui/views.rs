@@ -2,15 +2,15 @@ use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense, Stroke,
-    StrokeKind, Ui, vec2,
+    Ui, vec2,
 };
 use xcloud::device_info::Resolution;
 use xcloud::stream::CodecPreference;
 
 use super::app::{App, Load, LoginState, Screen, StreamTarget, Tab};
 use super::images::Images;
-use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM};
-use crate::settings::{PresentPref, Preset, Upscaling};
+use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM, paint_focus_ring};
+use crate::settings::{PresentPref, Preset, UI_SCALES, Upscaling};
 use crate::shared::MainMsg;
 use crate::update::{self, UpdateState};
 
@@ -41,7 +41,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
     }
     match &app.screen {
         Screen::Startup => {
-            ui.centered_and_justified(|ui| ui.spinner());
+            ui.centered_and_justified(|ui| busy(ui, app.settings.reduce_motion, 24.0));
         }
         Screen::Login(_) => login(app, ui),
         Screen::Home => home(app, ui),
@@ -69,14 +69,37 @@ fn focus_following(ui: &Ui) -> bool {
     })
 }
 
+fn busy(ui: &mut Ui, reduce_motion: bool, size: f32) {
+    if reduce_motion {
+        ui.label(RichText::new("…").size(size.max(16.0)).color(TEXT_DIM));
+    } else {
+        ui.add(egui::Spinner::new().size(size).color(ACCENT_BRIGHT));
+    }
+}
+
+fn focus_scroll(ui: &Ui, resp: &egui::Response) {
+    if resp.has_focus() && focus_following(ui) {
+        // Keep the focus ring's outside stroke visible without re-centering
+        // items that are already on screen.
+        ui.scroll_to_rect(resp.rect.expand(8.0), None);
+    }
+}
+
+fn focus_scroll_rect(ui: &Ui, rect: egui::Rect) {
+    if focus_following(ui) {
+        ui.scroll_to_rect(rect.expand(8.0), None);
+    }
+}
+
 fn big_button(ui: &mut Ui, text: &str) -> egui::Response {
     let resp = ui.add(
         egui::Button::new(RichText::new(text).size(20.0).strong())
-            .min_size(vec2(260.0, 52.0))
+            .min_size(vec2(260.0, 48.0))
             .corner_radius(10.0),
     );
-    if resp.has_focus() && focus_following(ui) {
-        resp.scroll_to_me(None);
+    focus_scroll(ui, &resp);
+    if resp.has_focus() {
+        paint_focus_ring(ui.painter(), resp.rect, 10.0);
     }
     resp
 }
@@ -86,8 +109,15 @@ fn login(app: &mut App, ui: &mut Ui) {
     let mut action_cancel = false;
     let mut open_url = None;
     let focus_reset = app.request_focus_reset;
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.12).max(20.0));
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                let compact = ui.available_height() < 780.0;
+                ui.add_space(
+                    (ui.available_height() * if compact { 0.04 } else { 0.12 })
+                        .max(if compact { 12.0 } else { 20.0 }),
+                );
         ui.label(
             RichText::new("NIMBUS")
                 .size(56.0)
@@ -106,7 +136,7 @@ fn login(app: &mut App, ui: &mut Ui) {
             .size(15.0)
             .color(TEXT_DIM),
         );
-        ui.add_space(40.0);
+        ui.add_space(if compact { 14.0 } else { 40.0 });
         let Screen::Login(state) = &app.screen else {
             return;
         };
@@ -121,7 +151,7 @@ fn login(app: &mut App, ui: &mut Ui) {
                 }
             }
             LoginState::Requesting => {
-                ui.spinner();
+                busy(ui, app.settings.reduce_motion, 24.0);
                 ui.label("Contacting Microsoft…");
             }
             LoginState::Code { code, qr } => {
@@ -136,37 +166,41 @@ fn login(app: &mut App, ui: &mut Ui) {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(&code.user_code)
-                        .font(FontId::monospace(44.0))
+                        .font(FontId::monospace(if compact { 38.0 } else { 44.0 }))
                         .strong(),
                 );
                 ui.add_space(12.0);
                 if let Some(qr) = qr {
-                    ui.add(egui::Image::new((qr.id(), vec2(190.0, 190.0))).corner_radius(8.0));
+                    let qr_size = if compact { 140.0 } else { 190.0 };
+                    ui.add(
+                        egui::Image::new((qr.id(), vec2(qr_size, qr_size))).corner_radius(8.0),
+                    );
                     ui.label(RichText::new("or scan this QR code").color(TEXT_DIM));
                 }
-                ui.add_space(12.0);
+                ui.add_space(if compact { 6.0 } else { 12.0 });
                 ui.horizontal(|ui| {
                     let w = 2.0 * 220.0 + ui.spacing().item_spacing.x;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                     let b =
                         ui.add(egui::Button::new("Open in browser").min_size(vec2(220.0, 44.0)));
+                    focus_scroll(ui, &b);
                     if focus_reset {
                         b.request_focus();
                     }
                     if b.clicked() {
                         open_url = Some(code.verification_uri_complete());
                     }
-                    if ui
-                        .add(egui::Button::new("Cancel").min_size(vec2(220.0, 44.0)))
-                        .clicked()
-                    {
+                    let cancel =
+                        ui.add(egui::Button::new("Cancel").min_size(vec2(220.0, 44.0)));
+                    focus_scroll(ui, &cancel);
+                    if cancel.clicked() {
                         action_cancel = true;
                     }
                 });
-                ui.add_space(16.0);
+                ui.add_space(if compact { 8.0 } else { 16.0 });
                 ui.horizontal(|ui| {
                     ui.add_space((ui.available_width() - 220.0).max(0.0) / 2.0);
-                    ui.spinner();
+                    busy(ui, app.settings.reduce_motion, 24.0);
                     ui.label("Waiting for you to sign in…");
                 });
             }
@@ -180,16 +214,17 @@ fn login(app: &mut App, ui: &mut Ui) {
                 if b.clicked() {
                     action_login = true;
                 }
-                if app.reauth_pending()
-                    && ui
-                        .add(egui::Button::new("Back").min_size(vec2(200.0, 44.0)))
-                        .clicked()
-                {
-                    action_cancel = true;
+                if app.reauth_pending() {
+                    let back = ui.add(egui::Button::new("Back").min_size(vec2(200.0, 44.0)));
+                    focus_scroll(ui, &back);
+                    if back.clicked() {
+                        action_cancel = true;
+                    }
                 }
             }
         }
     });
+        });
     if let Some(url) = open_url {
         let _ = webbrowser::open(&url);
     }
@@ -233,7 +268,10 @@ fn home(app: &mut App, ui: &mut Ui) {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(tag) = &app.gamertag {
-                        ui.label(RichText::new(tag).size(18.0).strong());
+                        let r = ui.add(
+                            egui::Label::new(RichText::new(tag).size(18.0).strong()).truncate(),
+                        );
+                        r.on_hover_text(tag);
                     }
                     let pads = app.gamepads.len();
                     let label = if pads == 0 {
@@ -255,10 +293,13 @@ fn home(app: &mut App, ui: &mut Ui) {
     egui::Panel::bottom("hints")
         .frame(Frame::new().inner_margin(Margin::symmetric(24, 8)).fill(Color32::from_rgb(14, 16, 15)))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new("LB / RB  switch tabs      A  select      B  back      Y  refresh      Right stick  scroll      View + Menu  in-game menu")
-                    .size(14.0)
-                    .color(TEXT_DIM),
+            ui.add(
+                egui::Label::new(
+                    RichText::new("LB / RB  switch tabs      A  select      B  back      Y  refresh      Right stick  scroll      View + Menu  in-game menu")
+                        .size(14.0)
+                        .color(TEXT_DIM),
+                )
+                .wrap(),
             );
         });
     egui::CentralPanel::default()
@@ -299,7 +340,7 @@ fn consoles(app: &mut App, ui: &mut Ui) {
             match &app.consoles {
                 Load::NotLoaded | Load::Loading => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        busy(ui, app.settings.reduce_motion, 20.0);
                         ui.label("Looking for your consoles…");
                     });
                 }
@@ -332,29 +373,43 @@ fn consoles(app: &mut App, ui: &mut Ui) {
                         for (i, c) in list.iter().enumerate() {
                             let (rect, resp) =
                                 ui.allocate_exact_size(vec2(340.0, 190.0), Sense::click());
+                            let resp = resp.on_hover_text(&c.device_name);
                             if i == 0 && focus_reset {
                                 resp.request_focus();
                             }
                             if resp.has_focus() && focus_following(ui) {
-                                resp.scroll_to_me(None);
+                                focus_scroll_rect(ui, rect);
                             }
                             let focused = resp.has_focus() || resp.hovered();
                             let p = ui.painter();
                             p.rect_filled(rect, 14.0, if focused { BG_CARD_HOVER } else { BG_CARD });
                             if resp.has_focus() {
-                                p.rect_stroke(
-                                    rect,
-                                    14.0,
-                                    Stroke::new(3.0, ACCENT_BRIGHT),
-                                    StrokeKind::Inside,
-                                );
+                                paint_focus_ring(p, rect, 14.0);
                             }
                             let x = rect.left() + 22.0;
-                            p.text(
+                            let name_rect = egui::Rect::from_min_size(
                                 egui::pos2(x, rect.top() + 22.0),
-                                Align2::LEFT_TOP,
-                                &c.device_name,
-                                FontId::proportional(26.0),
+                                vec2(rect.width() - 44.0, 32.0),
+                            );
+                            let max_name_w = name_rect.width();
+                            let mut name_font = 26.0;
+                            let mut name = p.layout_no_wrap(
+                                c.device_name.clone(),
+                                FontId::proportional(name_font),
+                                Color32::WHITE,
+                            );
+                            if name.size().x > max_name_w {
+                                name_font =
+                                    (name_font * max_name_w / name.size().x).clamp(16.0, 26.0);
+                                name = p.layout_no_wrap(
+                                    c.device_name.clone(),
+                                    FontId::proportional(name_font),
+                                    Color32::WHITE,
+                                );
+                            }
+                            p.with_clip_rect(name_rect).galley(
+                                name_rect.min,
+                                name,
                                 Color32::WHITE,
                             );
                             p.text(
@@ -369,7 +424,7 @@ fn consoles(app: &mut App, ui: &mut Ui) {
                             } else if c.power_state.eq_ignore_ascii_case("ConnectedStandby") {
                                 (Color32::from_rgb(240, 190, 60), "Sleeping (will wake up)")
                             } else {
-                                (Color32::from_rgb(140, 140, 140), c.power_state.as_str())
+                                (TEXT_DIM, c.power_state.as_str())
                             };
                             p.circle_filled(egui::pos2(x + 6.0, rect.top() + 100.0), 6.0, dot);
                             p.text(
@@ -383,7 +438,7 @@ fn consoles(app: &mut App, ui: &mut Ui) {
                                 egui::pos2(x, rect.bottom() - 56.0),
                                 vec2(rect.width() - 44.0, 38.0),
                             );
-                            p.rect_filled(btn, 19.0, if focused { ACCENT_BRIGHT } else { ACCENT });
+                            p.rect_filled(btn, 19.0, ACCENT);
                             p.text(
                                 btn.center(),
                                 Align2::CENTER_CENTER,
@@ -419,7 +474,7 @@ fn game_tile(
         resp.request_focus();
     }
     if resp.has_focus() && focus_following(ui) {
-        resp.scroll_to_me(None);
+        focus_scroll_rect(ui, rect);
     }
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -457,17 +512,12 @@ fn game_tile(
         }
     }
     if resp.has_focus() {
-        p.rect_stroke(
-            img_rect.expand(3.0),
-            14.0,
-            Stroke::new(3.0, ACCENT_BRIGHT),
-            StrokeKind::Outside,
-        );
+        paint_focus_ring(p, img_rect, 12.0);
     }
     let resp = if game.publisher.is_empty() {
-        resp
+        resp.on_hover_text(&game.name)
     } else {
-        resp.on_hover_text(&game.publisher)
+        resp.on_hover_text(format!("{}\n{}", game.name, game.publisher))
     };
     if !game.playable {
         let badge =
@@ -503,7 +553,7 @@ fn cloud(app: &mut App, ui: &mut Ui) {
     let lib = match &app.cloud {
         Load::NotLoaded | Load::Loading => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                busy(ui, app.settings.reduce_motion, 20.0);
                 ui.label("Loading the cloud library…");
             });
             return;
@@ -548,8 +598,9 @@ fn cloud(app: &mut App, ui: &mut Ui) {
             ui.checkbox(&mut app.show_all_games, "Show games I don't own");
             ui.add(
                 egui::TextEdit::singleline(&mut app.search)
-                    .hint_text("Search")
-                    .desired_width(240.0),
+                    .hint_text("Search games")
+                    .text_color(Color32::WHITE)
+                    .desired_width(220.0),
             );
         });
     });
@@ -629,7 +680,7 @@ fn choice_focus<T: PartialEq + Copy>(
     focus_selected: bool,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(220.0, 36.0), Sense::hover());
         ui.painter().text(
             rect.left_center(),
@@ -648,9 +699,7 @@ fn choice_focus<T: PartialEq + Copy>(
             if focus_selected && *value == *v {
                 r.request_focus();
             }
-            if r.has_focus() && focus_following(ui) {
-                r.scroll_to_me(None);
-            }
+            focus_scroll(ui, &r);
             if r.clicked() && *value != *v {
                 *value = *v;
                 changed = true;
@@ -672,12 +721,32 @@ fn settings(app: &mut App, ui: &mut Ui) {
     let mut cancel_update = false;
     let mut open_release = None;
     let focus_reset = app.request_focus_reset;
+    let reduce_motion = app.settings.reduce_motion;
     let scroll = app.ui_scroll;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
             ui.scroll_with_delta(scroll);
             let s = &mut app.settings;
+            section_title(ui, "Interface");
+            let scales: Vec<(f32, &str)> = UI_SCALES
+                .iter()
+                .map(|s| (*s, match *s { 0.9 => "90%", 1.0 => "100%", 1.1 => "110%", _ => "125%" }))
+                .collect();
+            changed |= choice(ui, "Interface scale", &mut s.ui_scale, &scales);
+            changed |= choice(
+                ui,
+                "Reduce motion",
+                &mut s.reduce_motion,
+                &[(false, "Off"), (true, "On")],
+            );
+            ui.label(
+                RichText::new(
+                    "Scale and reduced motion apply immediately. 100% is tuned for 1280×800; reduce motion disables spinners and scroll animation.",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(14.0);
             section_title(ui, "Stream quality");
             ui.label(RichText::new("Resolution, codec, bitrate, market and region apply on the next stream.").color(TEXT_DIM));
             let res: Vec<(Resolution, &str)> =
@@ -852,16 +921,12 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 &[(true, "On"), (false, "Off")],
             );
             let reset = ui.add(egui::Button::new("Reset settings to defaults").min_size(vec2(260.0, 38.0)));
-            if reset.has_focus() && focus_following(ui) {
-                reset.scroll_to_me(None);
-            }
+            focus_scroll(ui, &reset);
             if reset.clicked() {
                 reset_settings = true;
             }
             let export = ui.add(egui::Button::new("Export diagnostics").min_size(vec2(260.0, 38.0)));
-            if export.has_focus() && focus_following(ui) {
-                export.scroll_to_me(None);
-            }
+            focus_scroll(ui, &export);
             if export.clicked() {
                 export_diagnostics = true;
             }
@@ -882,9 +947,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 ui.label("Mock mode (no account).");
             } else {
                 let r = ui.add(egui::Button::new("Sign out").min_size(vec2(160.0, 38.0)));
-                if r.has_focus() && focus_following(ui) {
-                    r.scroll_to_me(None);
-                }
+                focus_scroll(ui, &r);
                 if r.clicked() {
                     sign_out = true;
                 }
@@ -915,7 +978,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 }
                 UpdateState::Checking => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        busy(ui, reduce_motion, 20.0);
                         ui.label("Checking GitHub releases…");
                     });
                 }
@@ -984,7 +1047,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 }
                 UpdateState::Installing => {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        busy(ui, reduce_motion, 20.0);
                         ui.label("Downloading, verifying and installing…");
                     });
                 }
@@ -1064,7 +1127,7 @@ fn connecting(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new(&c.name).size(38.0).strong());
         ui.add_space(18.0);
         if c.error.is_none() || c.next_retry.is_some() {
-            ui.add(egui::Spinner::new().size(44.0).color(ACCENT_BRIGHT));
+            busy(ui, app.settings.reduce_motion, 44.0);
         } else {
             ui.add_space(44.0);
         }
@@ -1129,6 +1192,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let Some(s) = app.stream.as_ref() else { return };
     let screen = ctx.content_rect();
+    let menu_width = (screen.width() * 0.68).clamp(520.0, 720.0);
 
     if s.first_frame.is_none() {
         egui::Area::new(egui::Id::unique("waiting"))
@@ -1136,7 +1200,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
             .show(&ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(&s.name).size(30.0).strong());
-                    ui.add(egui::Spinner::new().size(36.0).color(ACCENT_BRIGHT));
+                    busy(ui, app.settings.reduce_motion, 36.0);
                     ui.label(if s.ready {
                         "Waiting for video…"
                     } else {
@@ -1197,7 +1261,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                         ui.add_space(8.0);
                         ui.label(&d.text);
                         ui.add_space(16.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (i, b) in d.buttons.iter().enumerate() {
                                 let r = ui.add(egui::Button::new(b).min_size(vec2(140.0, 40.0)));
                                 if i == 0 && app.request_focus_reset {
@@ -1222,10 +1286,16 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                 Frame::new()
                     .fill(Color32::from_rgb(24, 27, 26))
                     .corner_radius(18.0)
-                    .inner_margin(Margin::same(28))
+                    .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(&s.name).size(26.0).strong());
+                        ui.set_max_width(menu_width);
+                        if screen.height() < 760.0 {
+                            ui.set_min_height((screen.height() - 64.0).max(260.0));
+                        }
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let mut menu_body = |ui: &mut Ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(&s.name).size(26.0).strong());
                             if let Some(t) = &s.title_info {
                                 ui.label(RichText::new(t).color(TEXT_DIM));
                             }
@@ -1241,7 +1311,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                 .color(TEXT_DIM),
                             );
                             ui.label(RichText::new(&app.renderer_info).color(TEXT_DIM));
-                            ui.add_space(14.0);
+                            ui.add_space(8.0);
                             let resume = big_button(ui, "Resume");
                             if app.request_focus_reset {
                                 resume.request_focus();
@@ -1270,7 +1340,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             if big_button(ui, "Request keyframe").clicked() {
                                 action = Some("keyframe");
                             }
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
                             let presets: Vec<(Preset, &str)> =
                                 Preset::ALL.iter().map(|p| (*p, p.label())).collect();
                             choice(ui, "Preset", &mut menu_preset, &presets);
@@ -1323,6 +1393,15 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                 }
                             }
                         });
+                        };
+                        if screen.height() < 760.0 {
+                            egui::ScrollArea::vertical()
+                                .max_height((screen.height() - 64.0).max(260.0))
+                                .auto_shrink([true, true])
+                                .show(ui, |ui| menu_body(ui));
+                        } else {
+                            menu_body(ui);
+                        }
                     });
             });
     }
@@ -1489,10 +1568,11 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
         .interactable(false)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_black_alpha(165))
+                .fill(Color32::from_black_alpha(190))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
+                    ui.set_max_width((ctx.content_rect().width() - 24.0).max(320.0));
                     for l in lines {
                         ui.label(
                             RichText::new(l)
@@ -1513,11 +1593,15 @@ fn toast(app: &App, ui: &mut Ui) {
         .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(Color32::from_rgb(34, 38, 36))
-                .stroke(Stroke::new(1.0, ACCENT))
+                .stroke(Stroke::new(2.0, ACCENT_BRIGHT))
                 .corner_radius(12.0)
                 .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(msg).size(16.0));
+                    ui.set_max_width((ui.ctx().content_rect().width() - 48.0).max(260.0));
+                    ui.add(
+                        egui::Label::new(RichText::new(msg).size(16.0).color(Color32::WHITE))
+                            .wrap(),
+                    );
                 });
         });
     ui.ctx().request_repaint_after(Duration::from_millis(500));

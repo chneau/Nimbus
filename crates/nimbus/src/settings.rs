@@ -30,6 +30,12 @@ pub enum Upscaling {
     Fsr,
 }
 
+pub const UI_SCALES: [f32; 4] = [0.9, 1.0, 1.1, 1.25];
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
 impl Upscaling {
     pub const ALL: [Upscaling; 2] = [Self::Off, Self::Fsr];
     pub fn label(self) -> &'static str {
@@ -68,6 +74,9 @@ pub struct Settings {
     pub present: PresentPref,
     pub sharpness: f32,
     pub upscaling: Upscaling,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    pub reduce_motion: bool,
     pub show_stats: bool,
     pub fullscreen_on_stream: bool,
     pub start_fullscreen: bool,
@@ -92,6 +101,8 @@ impl Default for Settings {
             present: PresentPref::LowLatency,
             sharpness: 0.35,
             upscaling: Upscaling::Off,
+            ui_scale: 1.0,
+            reduce_motion: false,
             show_stats: false,
             fullscreen_on_stream: true,
             start_fullscreen: false,
@@ -144,6 +155,9 @@ impl Settings {
         self.audio_buffer_ms = self.audio_buffer_ms.clamp(10, 200);
         self.deadzone = self.deadzone.clamp(0.0, 0.5);
         self.sharpness = self.sharpness.clamp(0.0, 1.0);
+        if !UI_SCALES.iter().any(|s| (s - self.ui_scale).abs() < 0.001) {
+            self.ui_scale = 1.0;
+        }
         if !matches!(self.present_fps, 0 | 24 | 30 | 40 | 60) {
             self.present_fps = 0;
         }

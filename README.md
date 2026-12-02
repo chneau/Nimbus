@@ -158,6 +158,8 @@ Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and sessio
 
 | Setting | Notes |
 |---|---|
+| Interface scale | 90 / 100 / 110 / 125%; applies immediately, defaults to 100% for 1280×800 |
+| Reduce motion | disables spinners and scroll animation |
 | Resolution | 720p (`android`), 1080p (`windows`), **1080p high bitrate** (`tizen`) device profiles |
 | H.264 profile | Main (default), High (experimental, falls back if the server doesn't offer it), Baseline |
 | Max bitrate | `b=AS` cap for slow connections; Unlimited by default |

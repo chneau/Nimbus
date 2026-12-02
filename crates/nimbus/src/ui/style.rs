@@ -33,6 +33,8 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(10.0, 10.0);
         style.spacing.button_padding = egui::vec2(16.0, 8.0);
         style.spacing.interact_size.y = 34.0;
+        style.animation_time = 0.2;
+        style.scroll_animation = egui::style::ScrollAnimation::default();
 
         let v = &mut style.visuals;
         *v = egui::Visuals::dark();
@@ -40,19 +42,52 @@ pub fn apply(ctx: &egui::Context) {
         v.window_fill = Color32::from_rgb(22, 25, 24);
         v.extreme_bg_color = Color32::from_rgb(20, 23, 22);
         v.selection.bg_fill = ACCENT;
-        v.selection.stroke = Stroke::new(1.5, Color32::WHITE);
+        v.selection.stroke = Stroke::new(2.0, Color32::WHITE);
         v.hyperlink_color = ACCENT_BRIGHT;
+        v.weak_text_color = Some(TEXT_DIM);
+        v.disabled_alpha = 0.65;
 
         let w = &mut v.widgets;
+        w.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_gray(220));
         w.inactive.weak_bg_fill = Color32::from_rgb(36, 41, 39);
         w.inactive.bg_fill = Color32::from_rgb(36, 41, 39);
+        w.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(82, 92, 87));
         w.inactive.fg_stroke = Stroke::new(1.0, Color32::from_gray(225));
         w.hovered.weak_bg_fill = Color32::from_rgb(52, 60, 56);
         w.hovered.bg_fill = Color32::from_rgb(52, 60, 56);
-        w.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+        w.hovered.bg_stroke = Stroke::new(2.0, ACCENT_BRIGHT);
         w.active.weak_bg_fill = ACCENT;
         w.active.bg_fill = ACCENT;
-        w.active.bg_stroke = Stroke::new(2.5, Color32::WHITE);
+        w.active.bg_stroke = Stroke::new(3.0, Color32::WHITE);
         w.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     });
+}
+
+/// Disable spinner/scroll animation without changing the rest of the theme.
+pub fn set_reduce_motion(ctx: &egui::Context, reduce: bool) {
+    ctx.all_styles_mut(|style| {
+        style.animation_time = if reduce { 0.0 } else { 0.2 };
+        style.scroll_animation = if reduce {
+            egui::style::ScrollAnimation::none()
+        } else {
+            egui::style::ScrollAnimation::default()
+        };
+    });
+}
+
+/// A high-contrast focus ring drawn outside the target, so it survives
+/// scrolling and does not disappear into a selected fill.
+pub fn paint_focus_ring(painter: &egui::Painter, rect: egui::Rect, radius: f32) {
+    painter.rect_stroke(
+        rect.expand(3.0),
+        radius + 3.0,
+        Stroke::new(6.0, Color32::from_black_alpha(190)),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect.expand(5.0),
+        radius + 5.0,
+        Stroke::new(3.0, ACCENT_BRIGHT),
+        egui::StrokeKind::Outside,
+    );
 }
