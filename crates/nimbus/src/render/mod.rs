@@ -85,7 +85,10 @@ impl Renderer {
         width: u32,
         height: u32,
         present: PresentPref,
+        zero_copy: bool,
     ) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = zero_copy;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -113,7 +116,9 @@ impl Renderer {
         #[cfg(target_os = "linux")]
         {
             let device_dma = device.features().contains(dma_feature);
-            let enabled = adapter_dma && info.backend == wgpu::Backend::Vulkan && device_dma;
+            let capable = adapter_dma && info.backend == wgpu::Backend::Vulkan && device_dma;
+            let enabled = zero_copy && capable;
+            nimbus_media::video::set_dmabuf_capable(capable);
             nimbus_media::video::set_dmabuf_supported(enabled);
             tracing::info!(
                 dmabuf = enabled,
@@ -123,7 +128,9 @@ impl Renderer {
                 "video interop"
             );
             if !enabled {
-                let reason = if info.backend != wgpu::Backend::Vulkan {
+                let reason = if !zero_copy {
+                    "zero-copy disabled in settings"
+                } else if info.backend != wgpu::Backend::Vulkan {
                     "wgpu backend is not Vulkan"
                 } else if !adapter_dma {
                     "adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF"

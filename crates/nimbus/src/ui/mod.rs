@@ -114,6 +114,7 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         init.width,
         init.height,
         init.settings.present,
+        init.settings.zero_copy,
     )?;
     let (frame_tx, frame_rx) = bounded::<()>(1);
     let (wake_tx, wake_rx) = bounded::<()>(1);

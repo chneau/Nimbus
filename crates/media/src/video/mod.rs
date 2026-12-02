@@ -9,10 +9,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "linux")]
 static DMA_BUF_SUPPORTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static DMA_BUF_CAPABLE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub fn set_dmabuf_capable(capable: bool) {
+    DMA_BUF_CAPABLE.store(capable, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+pub fn dmabuf_capable() -> bool {
+    DMA_BUF_CAPABLE.load(Ordering::Relaxed)
+}
 
 #[cfg(target_os = "linux")]
 pub fn set_dmabuf_supported(supported: bool) {
-    DMA_BUF_SUPPORTED.store(supported, Ordering::Relaxed);
+    DMA_BUF_SUPPORTED.store(supported && dmabuf_capable(), Ordering::Relaxed);
 }
 
 #[cfg(target_os = "linux")]

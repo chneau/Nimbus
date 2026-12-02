@@ -59,6 +59,7 @@ pub struct Settings {
     pub preset: Preset,
     pub dedup: bool,
     pub present_fps: u32,
+    pub zero_copy: bool,
     pub locale: String,
     pub xcloud_region: Option<String>,
 }
@@ -80,6 +81,7 @@ impl Default for Settings {
             preset: Preset::Balanced,
             dedup: true,
             present_fps: 0,
+            zero_copy: true,
             locale: "en-US".into(),
             xcloud_region: None,
         }
@@ -109,10 +111,25 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
+        let settings: Self = std::fs::read(path)
             .ok()
             .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.normalized()
+    }
+
+    fn normalized(mut self) -> Self {
+        self.playout_ms = self.playout_ms.min(150);
+        self.audio_buffer_ms = self.audio_buffer_ms.clamp(10, 200);
+        self.deadzone = self.deadzone.clamp(0.0, 0.5);
+        self.sharpness = self.sharpness.clamp(0.0, 1.0);
+        if !matches!(self.present_fps, 0 | 24 | 30 | 40 | 60) {
+            self.present_fps = 0;
+        }
+        if self.locale.is_empty() {
+            self.locale = "en-US".into();
+        }
+        self
     }
 
     pub fn save(&self, path: &Path) {

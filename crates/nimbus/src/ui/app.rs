@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -122,6 +123,7 @@ pub struct ActiveStream {
     pub name: String,
     pub session: Option<StreamSession>,
     task: Option<tokio::task::JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
     created: Arc<Mutex<Option<(GssvApi, SessionInfo)>>>,
     video: Option<VideoPipeline>,
     audio: Option<AudioPipeline>,
@@ -131,6 +133,7 @@ pub struct ActiveStream {
     pub ready: bool,
     pub menu_open: bool,
     pub dialog: Option<Dialog>,
+    pub confirm_disconnect: bool,
     present_times: VecDeque<Instant>,
     pub fps: f32,
     pub latency_ms: f32,
@@ -602,6 +605,8 @@ impl App {
                 .min(500),
         };
         let created: Arc<Mutex<Option<(GssvApi, SessionInfo)>>> = Arc::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_task = cancel.clone();
 
         let http = self.http.clone();
         let account = self.account.clone();
@@ -673,13 +678,21 @@ impl App {
                 let api2 = api.clone();
                 let tx2 = tx.clone();
                 let waker2 = waker.clone();
-                xcloud::stream::start_stream(account, api, target_id, cfg, sinks, move |p| {
-                    if let SessionProgress::Created(info) = &p {
-                        *created2.lock() = Some((api2.clone(), info.clone()));
-                    }
-                    let _ = tx2.send(Backend::StreamProgress(id, p));
-                    let _ = waker2.try_send(());
-                })
+                xcloud::stream::start_stream(
+                    account,
+                    api,
+                    target_id,
+                    cfg,
+                    sinks,
+                    cancel_task,
+                    move |p| {
+                        if let SessionProgress::Created(info) = &p {
+                            *created2.lock() = Some((api2.clone(), info.clone()));
+                        }
+                        let _ = tx2.send(Backend::StreamProgress(id, p));
+                        let _ = waker2.try_send(());
+                    },
+                )
                 .await
             }
             .await;
@@ -696,6 +709,7 @@ impl App {
             session: None,
             task: Some(task),
             created,
+            cancel,
             video: Some(video),
             audio: Some(audio),
             events: events_rx,
@@ -704,6 +718,7 @@ impl App {
             ready: false,
             menu_open: false,
             dialog: None,
+            confirm_disconnect: false,
             present_times: VecDeque::new(),
             fps: 0.0,
             latency_ms: 0.0,
@@ -732,8 +747,11 @@ impl App {
         self.shared
             .menu_open
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        s.cancel.store(true, Ordering::Relaxed);
         if let Some(task) = s.task.take() {
-            task.abort();
+            self.rt.spawn(async move {
+                let _ = task.await;
+            });
         }
         let session = s.session.take();
         let created = s.created.lock().take();
@@ -772,12 +790,14 @@ impl App {
             return;
         };
         *self.shared.stream.lock() = None;
-        if let Some(task) = s.task.take() {
-            task.abort();
-        }
+        s.cancel.store(true, Ordering::Relaxed);
+        let task = s.task.take();
         let session = s.session.take();
         let created = s.created.lock().take();
         self.rt.block_on(async move {
+            if let Some(task) = task {
+                let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            }
             let stop = async {
                 if let Some(session) = session {
                     session.stop().await;
@@ -856,6 +876,7 @@ impl App {
     pub fn toggle_menu(&mut self) {
         if let Some(s) = self.stream.as_mut() {
             s.menu_open = !s.menu_open;
+            s.confirm_disconnect = false;
             self.shared
                 .menu_open
                 .store(s.menu_open, std::sync::atomic::Ordering::Relaxed);
@@ -885,6 +906,12 @@ impl App {
         self.shared.set_deadzone(self.settings.deadzone);
         self.shared.set_dedup(self.settings.dedup);
         self.shared.set_present_fps(self.settings.present_fps);
+        #[cfg(target_os = "linux")]
+        if !self.settings.zero_copy {
+            nimbus_media::video::set_dmabuf_supported(false);
+        } else if nimbus_media::video::dmabuf_capable() {
+            nimbus_media::video::set_dmabuf_supported(true);
+        }
         if let Some(session) = self.stream.as_ref().and_then(|s| s.session.as_ref()) {
             session
                 .handle
@@ -926,7 +953,7 @@ impl App {
         }
         self.poll_stream();
         if let Some((_, t)) = &self.toast
-            && t.elapsed() > Duration::from_secs(6)
+            && t.elapsed() > Duration::from_secs(8)
         {
             self.toast = None;
         }
@@ -1094,7 +1121,6 @@ impl App {
                 StreamEvent::VideoSize { width, height } => {
                     s.server_video_size = Some((width, height))
                 }
-                StreamEvent::Rumble(_) => {}
                 StreamEvent::Dialog(d) => {
                     s.dialog = Some(d);
                     self.shared

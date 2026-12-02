@@ -98,6 +98,13 @@ fn login(app: &mut App, ui: &mut Ui) {
                 .size(18.0)
                 .color(TEXT_DIM),
         );
+        ui.label(
+            RichText::new(
+                "Sign in with the Microsoft account that owns your Xbox or Game Pass Ultimate subscription.",
+            )
+            .size(15.0)
+            .color(TEXT_DIM),
+        );
         ui.add_space(40.0);
         let Screen::Login(state) = &app.screen else {
             return;
@@ -293,6 +300,13 @@ fn consoles(app: &mut App, ui: &mut Ui) {
                         Color32::from_rgb(255, 120, 120),
                         format!("Couldn't list consoles: {e}"),
                     );
+                    ui.label(
+                        RichText::new("Check your network and sign-in, then retry.")
+                            .color(TEXT_DIM),
+                    );
+                    if ui.button("Retry").clicked() {
+                        app.refresh_consoles();
+                    }
                 }
                 Load::Loaded(list) if list.is_empty() => {
                     ui.label("No console found for this account.");
@@ -534,6 +548,7 @@ fn cloud(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
 
     let mut start = None;
+    let mut clear_search = false;
     let mut first = app.request_focus_reset;
     let scroll = app.ui_scroll;
     egui::ScrollArea::vertical()
@@ -564,9 +579,19 @@ fn cloud(app: &mut App, ui: &mut Ui) {
                 }
             });
             if games.is_empty() {
-                ui.label(RichText::new("No game matches.").color(TEXT_DIM));
+                if query.is_empty() {
+                    ui.label(RichText::new("No playable games in this library.").color(TEXT_DIM));
+                } else {
+                    ui.label(RichText::new("No game matches.").color(TEXT_DIM));
+                    if ui.button("Clear search").clicked() {
+                        clear_search = true;
+                    }
+                }
             }
         });
+    if clear_search {
+        app.search.clear();
+    }
     if let Some(g) = start {
         if g.playable {
             app.start_stream(StreamTarget::Cloud {
@@ -631,6 +656,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
     let mut changed = false;
     let mut region_changed = false;
     let mut sign_out = false;
+    let mut reset_settings = false;
     let focus_reset = app.request_focus_reset;
     let scroll = app.ui_scroll;
     egui::ScrollArea::vertical()
@@ -639,6 +665,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             ui.scroll_with_delta(scroll);
             let s = &mut app.settings;
             section_title(ui, "Stream quality");
+            ui.label(RichText::new("Resolution, codec, bitrate, market and region apply on the next stream.").color(TEXT_DIM));
             let res: Vec<(Resolution, &str)> =
                 Resolution::ALL.iter().map(|r| (*r, r.label())).collect();
             changed |= choice_focus(ui, "Resolution", &mut s.resolution, &res, focus_reset);
@@ -659,6 +686,22 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     (8, "8 Mbps"),
                 ],
             );
+            let locales = [
+                ("en-US", "English (US)"),
+                ("en-GB", "English (UK)"),
+                ("fr-FR", "French"),
+                ("de-DE", "German"),
+                ("es-ES", "Spanish"),
+                ("it-IT", "Italian"),
+                ("ja-JP", "Japanese"),
+                ("pt-BR", "Portuguese (BR)"),
+            ];
+            let mut locale = s.locale.as_str();
+            if choice(ui, "Market language", &mut locale, &locales) {
+                s.locale = locale.to_owned();
+                changed = true;
+                region_changed = true;
+            }
             let regions: Vec<String> = match &app.cloud {
                 Load::Loaded(lib) if lib.regions.len() > 1 => lib.regions.clone(),
                 _ => Vec::new(),
@@ -677,6 +720,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             let s = &mut app.settings;
             ui.add_space(14.0);
             section_title(ui, "Video");
+            ui.label(RichText::new("Presentation, playout, dedup, forced FPS and sharpening apply immediately. Fullscreen-on-connect applies next stream.").color(TEXT_DIM));
             let presets: Vec<(Preset, &str)> =
                 Preset::ALL.iter().map(|p| (*p, p.label())).collect();
             let mut preset = s.preset;
@@ -742,6 +786,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             );
             ui.add_space(14.0);
             section_title(ui, "Controls & audio");
+            ui.label(RichText::new("Deadzone applies immediately; audio buffer applies on the next stream.").color(TEXT_DIM));
             let mut dz = (s.deadzone * 100.0).round() as u32;
             if choice(
                 ui,
@@ -758,6 +803,44 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 &mut s.audio_buffer_ms,
                 &[(20, "20 ms"), (40, "40 ms"), (60, "60 ms"), (100, "100 ms")],
             );
+            ui.add_space(14.0);
+            section_title(ui, "Advanced");
+            ui.label(
+                RichText::new(
+                    "Risky options. Zero-copy (Linux) applies on the next stream; start-fullscreen on the next launch.",
+                )
+                .color(TEXT_DIM),
+            );
+            #[cfg(target_os = "linux")]
+            {
+                changed |= choice(
+                    ui,
+                    "Zero-copy DMA-BUF",
+                    &mut s.zero_copy,
+                    &[(true, "On"), (false, "Off (CPU transfer)")],
+                );
+            }
+            changed |= choice(
+                ui,
+                "Start fullscreen",
+                &mut s.start_fullscreen,
+                &[(true, "On"), (false, "Off")],
+            );
+            let reset = ui.add(egui::Button::new("Reset settings to defaults").min_size(vec2(260.0, 38.0)));
+            if reset.has_focus() && focus_following(ui) {
+                reset.scroll_to_me(None);
+            }
+            if reset.clicked() {
+                reset_settings = true;
+            }
+            if let Ok(v) = std::env::var("NIMBUS_PLAYOUT_MS") {
+                ui.label(
+                    RichText::new(format!(
+                        "NIMBUS_PLAYOUT_MS={v} overrides the playout target at stream start."
+                    ))
+                    .color(TEXT_DIM),
+                );
+            }
             ui.add_space(14.0);
             section_title(ui, "Account");
             if app.mock.is_some() {
@@ -787,6 +870,12 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 .color(TEXT_DIM),
             );
         });
+    if reset_settings {
+        app.settings = crate::settings::Settings::default();
+        app.show_stats = app.settings.show_stats;
+        app.request_focus_reset = true;
+        changed = true;
+    }
     if changed {
         app.show_stats = app.settings.show_stats;
         app.save_settings();
@@ -886,6 +975,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     let mut menu_dedup = app.settings.dedup;
     let mut menu_present_fps = app.settings.present_fps;
     let s = app.stream.as_ref().unwrap();
+    let mut confirm_disconnect = s.confirm_disconnect;
     if let Some(d) = &s.dialog {
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
             screen,
@@ -937,6 +1027,18 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             if let Some(t) = &s.title_info {
                                 ui.label(RichText::new(t).color(TEXT_DIM));
                             }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Presented {:.0} fps · source {:.0} fps · decode {:.1} ms · queue {:.1} ms · present {:.1} ms",
+                                    s.fps,
+                                    s.decode.source_fps,
+                                    s.decode.decode_ms_avg,
+                                    s.queue_ms,
+                                    s.present_wait_ms
+                                ))
+                                .color(TEXT_DIM),
+                            );
+                            ui.label(RichText::new(&app.renderer_info).color(TEXT_DIM));
                             ui.add_space(14.0);
                             let resume = big_button(ui, "Resume");
                             if app.request_focus_reset {
@@ -974,7 +1076,14 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                 ui,
                                 "Playout",
                                 &mut menu_playout,
-                                &[(0, "Off"), (50, "50"), (100, "100"), (150, "150")],
+                                &[
+                                    (0, "Off"),
+                                    (30, "30"),
+                                    (50, "50"),
+                                    (80, "80"),
+                                    (120, "120"),
+                                    (150, "150"),
+                                ],
                             );
                             choice(
                                 ui,
@@ -991,7 +1100,13 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Disconnect").size(20.0).strong(),
+                                        RichText::new(if confirm_disconnect {
+                                            "Confirm disconnect"
+                                        } else {
+                                            "Disconnect"
+                                        })
+                                        .size(20.0)
+                                        .strong(),
                                     )
                                     .fill(Color32::from_rgb(150, 40, 40))
                                     .min_size(vec2(260.0, 52.0))
@@ -999,7 +1114,11 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                 )
                                 .clicked()
                             {
-                                action = Some("disconnect");
+                                if confirm_disconnect {
+                                    action = Some("disconnect");
+                                } else {
+                                    confirm_disconnect = true;
+                                }
                             }
                         });
                     });
@@ -1008,6 +1127,9 @@ fn streaming(app: &mut App, ui: &mut Ui) {
 
     if let Some(i) = dialog_answer {
         app.answer_dialog(i);
+    }
+    if let Some(s) = app.stream.as_mut() {
+        s.confirm_disconnect = confirm_disconnect;
     }
     let preset_changed = menu_preset != app.settings.preset;
     if preset_changed {
@@ -1064,14 +1186,10 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
             "{}x{} · presented {:.0} fps · stream {:.0} fps   {}",
             d.width, d.height, s.fps, d.stream_fps, backend
         ),
+        format!("latency {:>5.1} ms", s.latency_ms),
         format!(
-            "latency {:>5.1} ms = queue {:.1} + decode {:.1} + render {:.1} (surface {:.1}) + present {:.1}",
-            s.latency_ms,
-            s.queue_ms,
-            d.decode_ms_avg,
-            s.render_ms,
-            s.surface_wait_ms,
-            s.present_wait_ms
+            "  queue {:.1} · decode {:.1} · render {:.1} (surface {:.1}) · present {:.1}",
+            s.queue_ms, d.decode_ms_avg, s.render_ms, s.surface_wait_ms, s.present_wait_ms
         ),
         format!(
             "bitrate {:>5.1} Mb/s   audio {:.0} kb/s",
@@ -1101,7 +1219,7 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
     ];
     if d.stream_fps > 0.0 {
         lines.push(format!(
-            "source  {:.0} fps ({:.0}% duplicates, distance {:.2}/{:.2}, threshold {:.2})",
+            "source  {:.0} fps · {:.0}% dup · dist {:.2}/{:.2} · thr {:.2}",
             d.source_fps,
             d.duplicate_ratio * 100.0,
             d.distance_p50,
@@ -1145,7 +1263,7 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
 fn toast(app: &App, ui: &mut Ui) {
     let Some((msg, _)) = &app.toast else { return };
     egui::Area::new(egui::Id::unique("toast"))
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 72.0))
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -64.0))
         .interactable(false)
         .show(ui.ctx(), |ui| {
             Frame::new()

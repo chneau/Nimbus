@@ -922,9 +922,7 @@ impl Driver {
                 Some(ChannelKind::Message) => self.on_message(&d.data),
                 Some(ChannelKind::Input) => {
                     match parse_server_packet(&d.data, self.encoder.version()) {
-                        Some(ServerInput::Vibration(v)) => {
-                            let _ = self.sinks.events.send(StreamEvent::Rumble(v));
-                        }
+                        Some(ServerInput::Vibration(_)) => {}
                         Some(ServerInput::VideoSize { width, height }) => {
                             let _ = self
                                 .sinks

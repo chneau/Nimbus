@@ -165,7 +165,11 @@ Debug environment variables:
 | Duplicate frames | Skip (default) presents only changed decoded frames; Present passes every decoded frame through |
 | Forced presentation FPS | Off (auto) / 24 / 30 / 40 / 60; decode continues, presentation is paced to the target |
 | Sharpening | contrast-adaptive sharpening strength |
-| Stick deadzone, audio buffer | |
+| Market language | locale used for the catalog/API |
+| Start fullscreen | launch the window fullscreen |
+| Zero-copy DMA-BUF | next-stream toggle for VA-API → Vulkan import; CPU transfer otherwise |
+| Reset settings | restore defaults (does not sign out) |
+| Stick deadzone, audio buffer | deadzone applies live; audio buffer applies next stream |
 
 The stats overlay distinguishes presented, stream and detected source fps,
 and shows the duplicate distance distribution/threshold. It also reports
@@ -225,6 +229,10 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
   It stays cheap at 1080p; on macOS it briefly locks the IOSurface base
   address, and on the Deck the DMA-BUF mapping is best-effort. If a buffer
   cannot be mapped, that stream is presented without suppression.
+* The Settings screen shows an active `NIMBUS_PLAYOUT_MS` override. Advanced
+  options are grouped separately; zero-copy and start-fullscreen are next-stream
+  / next-launch settings, while playout, presentation, dedup, forced FPS and
+  sharpening apply live.
 * The Steam Deck still uses FFmpeg (H.264 + VA-API only). The DMA-BUF import
   path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF`; when it is present the
   decoder tries VA-API → DRM PRIME → Vulkan, and when it is absent or a map

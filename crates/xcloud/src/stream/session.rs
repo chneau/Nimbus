@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -191,18 +192,27 @@ pub async fn start_stream(
     target: String,
     cfg: StreamConfig,
     sinks: StreamSinks,
+    cancel: Arc<AtomicBool>,
     progress: impl Fn(SessionProgress) + Send + Sync + 'static,
 ) -> Result<StreamSession> {
     progress(SessionProgress::Requesting);
     let info = api.start_session(&target).await?;
     tracing::info!(session = %info.session_id, "session created");
     progress(SessionProgress::Created(info.clone()));
+    if cancel.load(Ordering::Relaxed) {
+        let _ = api.stop(&info).await;
+        return Err(Error::Session("Cancelled".into()));
+    }
 
     let mut connect_sent_at: Option<Instant> = None;
     let mut wait_fetched = false;
     let mut errors = 0;
     let started = Instant::now();
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = api.stop(&info).await;
+            return Err(Error::Session("Cancelled".into()));
+        }
         let state = match api.session_state(&info).await {
             Ok(s) => {
                 errors = 0;
@@ -266,6 +276,10 @@ pub async fn start_stream(
         tokio::time::sleep(Duration::from_millis(1000)).await;
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        let _ = api.stop(&info).await;
+        return Err(Error::Session("Cancelled".into()));
+    }
     progress(SessionProgress::Negotiating);
     let server_details = if api.kind() == StreamKind::Home {
         api.server_details(&info).await.unwrap_or_else(|e| {
@@ -297,6 +311,10 @@ pub async fn start_stream(
     tracing::debug!(sdp = %offer_sdp, "local offer");
 
     let exchange = api.exchange_sdp(&info, &offer_sdp).await?;
+    if cancel.load(Ordering::Relaxed) {
+        let _ = api.stop(&info).await;
+        return Err(Error::Session("Cancelled".into()));
+    }
     let answer_sdp = exchange.sdp;
     let input_version = exchange.input_version.unwrap_or(9);
     tracing::debug!(sdp = %answer_sdp, "remote answer");
@@ -340,6 +358,10 @@ pub async fn start_stream(
         rtc::drain_setup(&mut rtc, &mut pending_events)?;
     }
     let remote_json = api.exchange_ice(&info, &local_json).await?;
+    if cancel.load(Ordering::Relaxed) {
+        let _ = api.stop(&info).await;
+        return Err(Error::Session("Cancelled".into()));
+    }
     let has_v6 = sockets.iter().any(|s| s.local.is_ipv6());
     let remote: Vec<Candidate> = ice::remote_candidates(&remote_json, server_details.as_ref())
         .into_iter()
