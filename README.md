@@ -105,7 +105,7 @@ artifact with `mise run deck:build`.
 Close Steam first, then run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chneau/Nimbus/main/scripts/install-deck.sh | bash
+curl -fsSL https://cdn.jsdelivr.net/gh/chneau/Nimbus@main/scripts/install-deck.sh | bash
 ```
 
 It installs `~/Applications/nimbus`, the icon and desktop entry, verifies the
