@@ -22,7 +22,7 @@ controller events (gilrs, own thread) ─► input packets (sent immediately, no
 | Resolution / bitrate | 720p or 1080p (`windows` device profile) | **1080p high-bitrate profile by default** (`tizen` device profile, the trick Better xCloud uses) |
 | H.264 profile | Main preferred via `setCodecPreferences` | Main preferred too, plus an optional High-profile offer |
 | Jitter buffer | Chromium's adaptive playout delay buffer | **adaptive 40–150 ms reorder/playout buffer** (default 50 ms) paced from RTP timestamps; `NIMBUS_PLAYOUT_MS` tunes or disables it |
-| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**. One frame in → one frame out after playout ordering |
+| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**; DMA-BUF import into Vulkan when the driver exposes it, otherwise CPU transfer. One frame in → one frame out after playout ordering |
 | Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, paced playout deadlines, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
 | Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and each change is written to the data channel immediately (+16 ms heartbeat), so ~8 ms less input delay on average |
 | Packet loss | frozen until a keyframe arrives | same freeze-until-keyframe behaviour (PLI + control message), but resumes after 700 ms if the encoder uses intra refresh instead |
@@ -52,6 +52,10 @@ depending on vsync phase. The stats overlay (F1) shows the live breakdown
 * Keyboard fallback when no controller is connected (Greenlight layout:
   Enter=A, Backspace=B, X, Y, arrows=D-pad, WASD=left stick, `[`/`]`=bumpers,
   `-`/`=`=triggers, M=Menu, V=View, N=Nexus).
+* **Duplicate-frame suppression**: a cheap fingerprint of each decoded frame
+  recognizes cadence duplicates (30 fps titles on a 60 fps stream) and skips
+  presenting them. The stats overlay (F1) reports source vs stream fps and the
+  duplicate ratio; Settings → Duplicate frames can disable it.
 * Hotkeys: **F1** stats, **F11** fullscreen, **Esc/F10** menu.
 
 ## Getting started
@@ -151,10 +155,20 @@ Debug environment variables:
 | Resolution | 720p (`android`), 1080p (`windows`), **1080p high bitrate** (`tizen`) device profiles |
 | H.264 profile | Main (default), High (experimental, falls back if the server doesn't offer it), Baseline |
 | Max bitrate | `b=AS` cap for slow connections; Unlimited by default |
+| Preset | Low latency (30 ms, mailbox, sharpening 0.25), Balanced (50 ms, mailbox, 0.35), Smooth (80 ms, V-Sync, 0.45) |
 | Playout buffer | Off / 30 / 50 / 80 / 120 / 150 ms; `NIMBUS_PLAYOUT_MS` overrides it at stream start |
 | Presentation | Low latency (mailbox when available, else V-Sync with one frame in flight), V-Sync (two frames, smoothest), Immediate (may tear) |
+| Duplicate frames | Skip (default) presents only changed decoded frames; Present passes every decoded frame through |
 | Sharpening | contrast-adaptive sharpening strength |
 | Stick deadzone, audio buffer | |
+
+The stats overlay also shows `display <hz> Hz` for the current renderer
+target. Nimbus does not try to force a compositor mode: on a Steam Deck use
+Game Display settings to keep the panel at 60 Hz for a 30 fps source, and a
+Vulkan frame-generation layer such as LSFG-VK sees the 30 unique presents and
+can multiply them to 60/90. The Deck's display pipeline does not expose FSR1
+for this Rust/Vulkan path; keep sharpening on, or use Gamescope's FSR when
+running the Deck build under it.
 
 Settings and the account token are stored in the platform config directory
 (`~/Library/Application Support/dev.nimbus.Nimbus` on macOS,
@@ -199,11 +213,19 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
 * No rumble: the controller library (gilrs) can't drive it on macOS.
   Controllers are read through IOKit HID (Mac) / evdev (Deck) with the SDL
   GameControllerDB mappings (Xbox, DualShock 4, DualSense, Switch Pro, …).
-* The Steam Deck still uses FFmpeg (H.264 + VA-API only). The pure-Rust
-  VA-API option (`cros-codecs`) holds decoded frames until its reference
-  buffer fills (up to ~4 frames, ~67 ms at 1080p60), so switching needs a
-  patched low-latency output path and validation on real Deck hardware.
-* Possible next steps: zero-copy VA-API → Vulkan (DMA-BUF) on the Deck, HDR,
-  Flatpak packaging.
+* Duplicate detection samples the decoded luma plane: a 32×32 grid, so it
+  stays cheap even at 1080p. On macOS it briefly locks the IOSurface base
+  address; on the Deck the DMA-BUF mapping is best-effort. If a buffer cannot
+  be mapped, that stream is presented without suppression.
+* The Steam Deck still uses FFmpeg (H.264 + VA-API only). The DMA-BUF import
+  path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF`; when it is present the
+  decoder tries VA-API → DRM PRIME → Vulkan, and when it is absent or a map
+  fails it transfers the frame to CPU memory. The import path is compiled and
+  wired but has not been validated on Deck hardware.
+* The pure-Rust VA-API option (`cros-codecs`) holds decoded frames until its
+  reference buffer fills (up to ~4 frames, ~67 ms at 1080p60), so switching
+  needs a patched low-latency output path and validation on real Deck hardware.
+* Possible next steps: validate the zero-copy VA-API → Vulkan path on Deck
+  hardware, HDR, Flatpak packaging.
 
 Not affiliated with Microsoft. Xbox is a trademark of Microsoft Corporation.

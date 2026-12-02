@@ -199,6 +199,7 @@ impl App {
             .timeout(Duration::from_secs(30))
             .build()
             .expect("http client");
+        shared.set_dedup(settings.dedup);
         let (backend_tx, backend_rx) = unbounded();
         let images = Images::new(
             rt.handle().clone(),
@@ -865,6 +866,7 @@ impl App {
     pub fn save_settings(&mut self) {
         self.settings.save(&self.paths.settings());
         self.shared.set_deadzone(self.settings.deadzone);
+        self.shared.set_dedup(self.settings.dedup);
         if let Some(session) = self.stream.as_ref().and_then(|s| s.session.as_ref()) {
             session
                 .handle
@@ -1103,6 +1105,10 @@ impl App {
                             mbps = format!("{:.1}", s.net.video_kbps / 1000.0),
                             decoded = s.decode.decoded_frames,
                             skipped = s.decode.skipped_frames,
+                            zero_copy = s.decode.zero_copy,
+                            source_fps = format!("{:.0}", s.decode.source_fps),
+                            duplicates = format!("{:.0}%", s.decode.duplicate_ratio * 100.0),
+                            dedup_skipped = s.decode.dedup_skipped,
                             "stream stats"
                         );
                     }

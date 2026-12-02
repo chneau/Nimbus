@@ -21,6 +21,7 @@ pub struct UiInit {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    pub display_hz: f32,
     pub ui_rx: Receiver<UiMsg>,
     pub main_tx: MainTx,
     pub shared: Arc<Shared>,
@@ -120,6 +121,7 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
     style::apply(&ctx);
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
+    let display_hz = init.display_hz;
     let mut app = App::new(
         init.paths,
         init.settings,
@@ -128,7 +130,12 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         frame_tx,
         wake_tx,
     );
-    app.renderer_info = format!("{} · {:?}", renderer.adapter_name, renderer.present_mode());
+    app.renderer_info = format!(
+        "{} · {:?} · display {:.0} Hz",
+        renderer.adapter_name,
+        renderer.present_mode(),
+        display_hz
+    );
 
     let ui_rx = init.ui_rx;
     let mut scale = init.scale.max(0.5);
@@ -226,8 +233,12 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         if app.settings.present != present_pref {
             present_pref = app.settings.present;
             renderer.set_present(present_pref);
-            app.renderer_info =
-                format!("{} · {:?}", renderer.adapter_name, renderer.present_mode());
+            app.renderer_info = format!(
+                "{} · {:?} · display {:.0} Hz",
+                renderer.adapter_name,
+                renderer.present_mode(),
+                display_hz
+            );
         }
 
         if let Some(pic) = app.take_picture() {

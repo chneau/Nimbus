@@ -55,6 +55,29 @@ impl PixelBuffer {
         CVPixelBufferGetHeight(&self.0) as u32
     }
 
+    pub fn fingerprint(&self) -> Option<u64> {
+        let pb = &*self.0;
+        unsafe {
+            CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
+        }
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        let height = CVPixelBufferGetHeightOfPlane(pb, 0);
+        let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) as *const u8;
+        let hash = if base.is_null() || stride == 0 || height == 0 {
+            None
+        } else {
+            Some(super::hash_plane(
+                unsafe { std::slice::from_raw_parts(base, stride * height) },
+                stride,
+                height as u32,
+            ))
+        };
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
+        }
+        hash
+    }
+
     pub fn copy_to_cpu(&self, pool: &super::BufferPool) -> super::CpuImage {
         let pb = &*self.0;
         unsafe {

@@ -1,10 +1,17 @@
 use std::ffi::CStr;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
 
 use ffmpeg_sys_next as ff;
 
-use super::{BufferPool, CpuImage, FrameImage, Matrix, PixelLayout, Plane, VideoFrame};
+use super::{
+    BufferPool, CpuImage, DmaBufImage, DmaBufPlane, FrameImage, Matrix, PixelLayout, Plane,
+    VideoFrame,
+};
 use crate::MediaError;
+
+const DRM_FORMAT_NV12: u32 = 0x3231_564e;
+const DRM_FORMAT_YUV420: u32 = 0x3231_5559;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HwPreference {
@@ -17,6 +24,7 @@ pub struct VideoDecoder {
     pkt: *mut ff::AVPacket,
     frame: *mut ff::AVFrame,
     sw_frame: *mut ff::AVFrame,
+    drm_frame: *mut ff::AVFrame,
     hw_device: *mut ff::AVBufferRef,
     hw_format: Option<ff::AVPixelFormat>,
     backend: &'static str,
@@ -96,6 +104,7 @@ impl VideoDecoder {
                 pkt: ff::av_packet_alloc(),
                 frame: ff::av_frame_alloc(),
                 sw_frame: ff::av_frame_alloc(),
+                drm_frame: ff::av_frame_alloc(),
                 hw_device: ptr::null_mut(),
                 hw_format: None,
                 backend: "Software",
@@ -235,12 +244,103 @@ impl VideoDecoder {
         self.consecutive_errors
     }
 
+    unsafe fn extract_dmabuf(
+        &mut self,
+        src: *mut ff::AVFrame,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        unsafe {
+            ff::av_frame_unref(self.drm_frame);
+            (*self.drm_frame).format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
+            let ret = ff::av_hwframe_map(self.drm_frame, src, ff::AV_HWFRAME_MAP_READ as i32);
+            if ret < 0 {
+                return Ok(None);
+            }
+            let desc = (*self.drm_frame).data[0] as *const ff::AVDRMFrameDescriptor;
+            if desc.is_null() || (*desc).nb_layers != 1 {
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
+            }
+            let layer = &(*desc).layers[0];
+            let layout = if layer.format == DRM_FORMAT_NV12 {
+                PixelLayout::Nv12
+            } else if layer.format == DRM_FORMAT_YUV420 {
+                PixelLayout::Yuv420p
+            } else {
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
+            };
+            let count = match layout {
+                PixelLayout::Nv12 => 2,
+                PixelLayout::Yuv420p => 3,
+            };
+            if layer.nb_planes < count {
+                ff::av_frame_unref(self.drm_frame);
+                return Ok(None);
+            }
+            let f = &*src;
+            let width = f.width as u32;
+            let height = f.height as u32;
+            let mut planes = Vec::with_capacity(count as usize);
+            for (i, plane) in layer.planes.iter().take(count as usize).enumerate() {
+                let plane = *plane;
+                if plane.object_index < 0 || plane.object_index >= (*desc).nb_objects {
+                    ff::av_frame_unref(self.drm_frame);
+                    return Ok(None);
+                }
+                let object = &(*desc).objects[plane.object_index as usize];
+                let fd = libc::dup(object.fd);
+                if fd < 0 {
+                    ff::av_frame_unref(self.drm_frame);
+                    return Ok(None);
+                }
+                let (pw, ph) = if i == 0 {
+                    (width, height)
+                } else {
+                    (width.div_ceil(2), height.div_ceil(2))
+                };
+                planes.push(DmaBufPlane {
+                    fd: OwnedFd::from_raw_fd(fd),
+                    offset: plane.offset as u64,
+                    stride: plane.pitch as u64,
+                    modifier: object.format_modifier,
+                    width: pw,
+                    height: ph,
+                });
+            }
+            let full_range = f.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG;
+            let matrix = match f.colorspace {
+                ff::AVColorSpace::AVCOL_SPC_BT470BG | ff::AVColorSpace::AVCOL_SPC_SMPTE170M => {
+                    Matrix::Bt601
+                }
+                ff::AVColorSpace::AVCOL_SPC_UNSPECIFIED if height < 720 => Matrix::Bt601,
+                _ => Matrix::Bt709,
+            };
+            let frame = VideoFrame {
+                width,
+                height,
+                full_range,
+                matrix,
+                pts: f.pts,
+                image: FrameImage::DmaBuf(DmaBufImage { layout, planes }),
+            };
+            ff::av_frame_unref(self.drm_frame);
+            Ok(Some(frame))
+        }
+    }
+
     unsafe fn extract(&mut self) -> Result<VideoFrame, MediaError> {
         unsafe {
             let mut src = self.frame;
             if let Some(hw) = self.hw_format
                 && (*src).format == hw as i32
             {
+                if super::dmabuf_supported() {
+                    match self.extract_dmabuf(src) {
+                        Ok(Some(frame)) => return Ok(frame),
+                        Ok(None) => {}
+                        Err(e) => tracing::debug!("dmabuf frame mapping failed: {e}"),
+                    }
+                }
                 ff::av_frame_unref(self.sw_frame);
                 let ret = ff::av_hwframe_transfer_data(self.sw_frame, src, 0);
                 if ret < 0 {
@@ -328,6 +428,7 @@ impl Drop for VideoDecoder {
         unsafe {
             ff::av_frame_free(&mut self.frame);
             ff::av_frame_free(&mut self.sw_frame);
+            ff::av_frame_free(&mut self.drm_frame);
             ff::av_packet_free(&mut self.pkt);
             ff::avcodec_free_context(&mut self.ctx);
             if !self.hw_device.is_null() {

@@ -1,6 +1,8 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use nimbus_media::video::DmaBufImage;
 use nimbus_media::video::{CpuImage, FrameImage, Matrix, PixelLayout, VideoFrame};
 
 use crate::settings::PresentPref;
@@ -91,14 +93,31 @@ impl Renderer {
         .context("no compatible GPU adapter")?;
         let info = adapter.get_info();
         tracing::info!(name = %info.name, backend = ?info.backend, "GPU adapter");
+        let dma_feature = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        let required_features = if adapter.features().contains(dma_feature) {
+            dma_feature
+        } else {
+            wgpu::Features::empty()
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("nimbus"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         }))
         .context("request_device")?;
+        #[cfg(target_os = "linux")]
+        nimbus_media::video::set_dmabuf_supported(
+            required_features.contains(dma_feature)
+                && info.backend == wgpu::Backend::Vulkan
+                && device.features().contains(dma_feature),
+        );
+        #[cfg(target_os = "linux")]
+        tracing::info!(
+            dmabuf = nimbus_media::video::dmabuf_supported(),
+            "video interop"
+        );
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -414,6 +433,87 @@ impl Renderer {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn upload_dmabuf(&mut self, img: &DmaBufImage) -> bool {
+        let Some(hal_device) = (unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+            return false;
+        };
+        let mut textures = Vec::with_capacity(img.planes.len());
+        for (i, plane) in img.planes.iter().enumerate() {
+            let format = match (img.layout, i) {
+                (PixelLayout::Nv12, 1) => wgpu::TextureFormat::Rg8Unorm,
+                _ => wgpu::TextureFormat::R8Unorm,
+            };
+            let size = wgpu::Extent3d {
+                width: plane.width,
+                height: plane.height,
+                depth_or_array_layers: 1,
+            };
+            let hal_desc = wgpu::hal::TextureDescriptor {
+                label: Some("dmabuf plane"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::wgt::TextureUses::RESOURCE,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+            };
+            let fd = match plane.fd.try_clone() {
+                Ok(fd) => fd,
+                Err(e) => {
+                    tracing::warn!("dmabuf fd clone failed: {e}");
+                    return false;
+                }
+            };
+            let hal_texture = match unsafe {
+                hal_device.texture_from_dmabuf_fd(
+                    fd,
+                    &hal_desc,
+                    plane.modifier,
+                    plane.stride,
+                    plane.offset,
+                )
+            } {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("dmabuf texture import failed: {e}");
+                    return false;
+                }
+            };
+            let desc = wgpu::TextureDescriptor {
+                label: Some("dmabuf plane"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            };
+            let texture = unsafe {
+                self.device
+                    .create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                        hal_texture,
+                        &desc,
+                        wgpu::wgt::TextureUses::RESOURCE,
+                    )
+            };
+            textures.push(texture);
+        }
+        let bind_group = self.bind_group(&textures);
+        self.video = Some(VideoTextures {
+            width: img.planes[0].width,
+            height: img.planes[0].height,
+            layout: img.layout,
+            zero_copy: true,
+            planes: textures,
+            bind_group,
+        });
+        true
+    }
+
     fn ensure_cpu_textures(&mut self, img: &CpuImage, width: u32, height: u32) {
         if let Some(v) = &self.video
             && !v.zero_copy
@@ -564,6 +664,13 @@ impl Renderer {
     pub fn upload(&mut self, frame: &VideoFrame, sharpness: f32) {
         match &frame.image {
             FrameImage::Cpu(img) => self.upload_cpu(img, frame.width, frame.height),
+            #[cfg(target_os = "linux")]
+            FrameImage::DmaBuf(img) => {
+                if !self.upload_dmabuf(img) {
+                    nimbus_media::video::set_dmabuf_supported(false);
+                    tracing::warn!("dmabuf import failed; falling back to CPU frames");
+                }
+            }
             #[cfg(target_os = "macos")]
             FrameImage::PixelBuffer(pb) => {
                 if !self.upload_zero_copy(pb) {

@@ -23,6 +23,25 @@ impl PresentPref {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Preset {
+    LowLatency,
+    #[default]
+    Balanced,
+    Smooth,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [Preset::LowLatency, Preset::Balanced, Preset::Smooth];
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::LowLatency => "Low latency",
+            Preset::Balanced => "Balanced",
+            Preset::Smooth => "Smooth",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -37,6 +56,8 @@ pub struct Settings {
     pub deadzone: f32,
     pub audio_buffer_ms: u32,
     pub playout_ms: u32,
+    pub preset: Preset,
+    pub dedup: bool,
     pub locale: String,
     pub xcloud_region: Option<String>,
 }
@@ -55,6 +76,8 @@ impl Default for Settings {
             deadzone: 0.08,
             audio_buffer_ms: 40,
             playout_ms: 50,
+            preset: Preset::Balanced,
+            dedup: true,
             locale: "en-US".into(),
             xcloud_region: None,
         }
@@ -62,6 +85,27 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn apply_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        match preset {
+            Preset::LowLatency => {
+                self.playout_ms = 30;
+                self.present = PresentPref::LowLatency;
+                self.sharpness = 0.25;
+            }
+            Preset::Balanced => {
+                self.playout_ms = 50;
+                self.present = PresentPref::LowLatency;
+                self.sharpness = 0.35;
+            }
+            Preset::Smooth => {
+                self.playout_ms = 80;
+                self.present = PresentPref::VSync;
+                self.sharpness = 0.45;
+            }
+        }
+    }
+
     pub fn load(path: &Path) -> Self {
         std::fs::read(path)
             .ok()

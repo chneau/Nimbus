@@ -102,10 +102,15 @@ impl Shell {
                     .start_fullscreen
                     .then_some(Fullscreen::Borderless(None)),
             );
-        if let Some(m) = event_loop
+        let monitor = event_loop
             .primary_monitor()
-            .or_else(|| event_loop.available_monitors().next())
-        {
+            .or_else(|| event_loop.available_monitors().next());
+        let display_hz = monitor
+            .as_ref()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|m| m as f32 / 1000.0)
+            .unwrap_or(0.0);
+        if let Some(m) = monitor {
             let s = size.to_physical::<i32>(m.scale_factor());
             let (mw, mh) = (m.size().width as i32, m.size().height as i32);
             attrs = attrs.with_position(PhysicalPosition::new(
@@ -135,6 +140,7 @@ impl Shell {
             width: px.width,
             height: px.height,
             scale: window.scale_factor() as f32,
+            display_hz,
             ui_rx: self.ui_rx.take().context("UI already started")?,
             main_tx: MainTx(self.proxy.clone()),
             shared: self.shared.clone(),

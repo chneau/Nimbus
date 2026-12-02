@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +34,11 @@ pub struct DecodeStats {
     pub decode_ms_max: f32,
     pub width: u32,
     pub height: u32,
+    pub zero_copy: bool,
+    pub stream_fps: f32,
+    pub source_fps: f32,
+    pub duplicate_ratio: f32,
+    pub dedup_skipped: u64,
 }
 
 #[derive(Default)]
@@ -121,6 +127,8 @@ fn video_thread(
     let mut last_output = Instant::now();
     let mut last_reset: Option<Instant> = None;
     let mut avg = 0f32;
+    let mut last_fingerprint: Option<u64> = None;
+    let mut samples: VecDeque<(Instant, bool)> = VecDeque::new();
 
     loop {
         let f = match rx.recv_timeout(Duration::from_millis(250)) {
@@ -181,6 +189,29 @@ fn video_thread(
                 } else {
                     avg * 0.95 + ms * 0.05
                 };
+                let fingerprint = frame.fingerprint();
+                let duplicate = fingerprint.is_some() && fingerprint == last_fingerprint;
+                last_fingerprint = fingerprint;
+                samples.push_back((decoded, duplicate));
+                let cutoff = decoded
+                    .checked_sub(Duration::from_secs(2))
+                    .unwrap_or(decoded);
+                while samples.front().is_some_and(|(t, _)| *t < cutoff) {
+                    samples.pop_front();
+                }
+                let sample_count = samples.len();
+                let duplicates = samples.iter().filter(|(_, d)| *d).count();
+                let stream_fps = if sample_count > 1 {
+                    let first = samples.front().map(|(t, _)| *t).unwrap_or(decoded);
+                    let secs = decoded.saturating_duration_since(first).as_secs_f32();
+                    if secs > 0.0 {
+                        sample_count as f32 / secs
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 {
                     let mut s = stats.lock();
                     s.decoded_frames += 1;
@@ -188,6 +219,20 @@ fn video_thread(
                     s.decode_ms_max = s.decode_ms_max.max(ms) * 0.999;
                     s.width = frame.width;
                     s.height = frame.height;
+                    s.zero_copy = frame.is_zero_copy();
+                    s.stream_fps = stream_fps;
+                    s.duplicate_ratio = if sample_count > 0 {
+                        duplicates as f32 / sample_count as f32
+                    } else {
+                        0.0
+                    };
+                    s.source_fps = stream_fps * (1.0 - s.duplicate_ratio);
+                    if duplicate && shared.dedup() {
+                        s.dedup_skipped += 1;
+                    }
+                }
+                if duplicate && shared.dedup() {
+                    continue;
                 }
                 let replaced = mailbox.put(DecodedPicture {
                     frame,

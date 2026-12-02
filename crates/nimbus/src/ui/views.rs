@@ -10,7 +10,7 @@ use xcloud::stream::CodecPreference;
 use super::app::{App, Load, LoginState, Screen, StreamTarget, Tab};
 use super::images::Images;
 use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM};
-use crate::settings::PresentPref;
+use crate::settings::{PresentPref, Preset};
 use crate::shared::MainMsg;
 
 pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
@@ -641,6 +641,13 @@ fn settings(app: &mut App, ui: &mut Ui) {
             let s = &mut app.settings;
             ui.add_space(14.0);
             section_title(ui, "Video");
+            let presets: Vec<(Preset, &str)> =
+                Preset::ALL.iter().map(|p| (*p, p.label())).collect();
+            let mut preset = s.preset;
+            if choice(ui, "Preset", &mut preset, &presets) {
+                s.apply_preset(preset);
+                changed = true;
+            }
             let presents: Vec<(PresentPref, &str)> =
                 PresentPref::ALL.iter().map(|p| (*p, p.label())).collect();
             changed |= choice(ui, "Presentation", &mut s.present, &presents);
@@ -656,6 +663,12 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     (120, "120 ms"),
                     (150, "150 ms"),
                 ],
+            );
+            changed |= choice(
+                ui,
+                "Duplicate frames",
+                &mut s.dedup,
+                &[(true, "Skip"), (false, "Present")],
             );
             let mut sharp = (s.sharpness * 100.0).round() as u32;
             if choice(
@@ -824,6 +837,8 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     let mut action: Option<&'static str> = None;
     let mut dialog_answer = None;
     let mut menu_playout = app.settings.playout_ms;
+    let mut menu_preset = app.settings.preset;
+    let mut menu_dedup = app.settings.dedup;
     let s = app.stream.as_ref().unwrap();
     if let Some(d) = &s.dialog {
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
@@ -906,11 +921,20 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                 action = Some("keyframe");
                             }
                             ui.add_space(10.0);
+                            let presets: Vec<(Preset, &str)> =
+                                Preset::ALL.iter().map(|p| (*p, p.label())).collect();
+                            choice(ui, "Preset", &mut menu_preset, &presets);
                             choice(
                                 ui,
                                 "Playout",
                                 &mut menu_playout,
                                 &[(0, "Off"), (50, "50"), (100, "100"), (150, "150")],
+                            );
+                            choice(
+                                ui,
+                                "Duplicates",
+                                &mut menu_dedup,
+                                &[(true, "Skip"), (false, "Present")],
                             );
                             if ui
                                 .add(
@@ -933,8 +957,19 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     if let Some(i) = dialog_answer {
         app.answer_dialog(i);
     }
-    if menu_playout != app.settings.playout_ms {
+    let preset_changed = menu_preset != app.settings.preset;
+    if preset_changed {
+        app.settings.apply_preset(menu_preset);
+    }
+    let playout_changed = !preset_changed && menu_playout != app.settings.playout_ms;
+    if playout_changed {
         app.settings.playout_ms = menu_playout;
+    }
+    let dedup_changed = menu_dedup != app.settings.dedup;
+    if dedup_changed {
+        app.settings.dedup = menu_dedup;
+    }
+    if preset_changed || playout_changed || dedup_changed {
         app.save_settings();
     }
     match action {
@@ -961,18 +996,15 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
     let Some(s) = app.stream.as_ref() else { return };
     let d = &s.decode;
     let n = &s.net;
+    let backend = if d.backend.is_empty() {
+        "…".to_owned()
+    } else if d.zero_copy {
+        format!("{} · zero-copy", d.backend)
+    } else {
+        d.backend.to_owned()
+    };
     let mut lines = vec![
-        format!(
-            "{}x{} @ {:.0} fps   {}",
-            d.width,
-            d.height,
-            s.fps,
-            if d.backend.is_empty() {
-                "…"
-            } else {
-                d.backend
-            }
-        ),
+        format!("{}x{} @ {:.0} fps   {}", d.width, d.height, s.fps, backend),
         format!(
             "latency {:>5.1} ms = net {:.1} + decode {:.1} + render {:.1}",
             s.latency_ms, s.queue_ms, d.decode_ms_avg, s.render_ms
@@ -995,10 +1027,18 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
         ),
         format!("buffer  {:.0} ms", n.buffer_ms),
         format!(
-            "frames  {} decoded · {} skipped · {} hidden",
-            d.decoded_frames, d.skipped_frames, d.dropped_for_keyframe
+            "frames  {} decoded · {} skipped · {} hidden · {} dedup",
+            d.decoded_frames, d.skipped_frames, d.dropped_for_keyframe, d.dedup_skipped
         ),
     ];
+    if d.stream_fps > 0.0 {
+        lines.push(format!(
+            "source  {:.0} fps ({:.0} fps stream, {:.0}% duplicates)",
+            d.source_fps,
+            d.stream_fps,
+            d.duplicate_ratio * 100.0
+        ));
+    }
     if let Some((w, h)) = s.server_video_size {
         lines.push(format!("server  {w}x{h}"));
     }

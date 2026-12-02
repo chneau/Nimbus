@@ -80,6 +80,7 @@ pub struct Shared {
     pub stream: Mutex<Option<StreamHandle>>,
     pub menu_open: AtomicBool,
     deadzone_bits: AtomicU32,
+    dedup: AtomicBool,
 }
 
 impl Shared {
@@ -88,6 +89,7 @@ impl Shared {
             stream: Mutex::new(None),
             menu_open: AtomicBool::new(false),
             deadzone_bits: AtomicU32::new(deadzone.to_bits()),
+            dedup: AtomicBool::new(true),
         }
     }
 
@@ -97,6 +99,14 @@ impl Shared {
 
     pub fn set_deadzone(&self, v: f32) {
         self.deadzone_bits.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn dedup(&self) -> bool {
+        self.dedup.load(Ordering::Relaxed)
+    }
+
+    pub fn set_dedup(&self, v: bool) {
+        self.dedup.store(v, Ordering::Relaxed);
     }
 
     pub fn game_input(&self) -> Option<StreamHandle> {
