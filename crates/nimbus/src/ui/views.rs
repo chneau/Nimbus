@@ -91,6 +91,12 @@ fn focus_scroll_rect(ui: &Ui, rect: egui::Rect) {
     }
 }
 
+fn focus_button(ui: &mut Ui, text: &str) -> egui::Response {
+    let resp = ui.button(text);
+    focus_scroll(ui, &resp);
+    resp
+}
+
 fn big_button(ui: &mut Ui, text: &str) -> egui::Response {
     let resp = ui.add(
         egui::Button::new(RichText::new(text).size(20.0).strong())
@@ -560,7 +566,7 @@ fn cloud(app: &mut App, ui: &mut Ui) {
         }
         Load::Failed(e) => {
             ui.label(RichText::new(e).color(Color32::from_rgb(255, 120, 120)));
-            if ui.button("Retry").clicked() {
+            if focus_button(ui, "Retry").clicked() {
                 app.refresh_cloud();
             }
             return;
@@ -642,7 +648,7 @@ fn cloud(app: &mut App, ui: &mut Ui) {
                     ui.label(RichText::new("No playable games in this library.").color(TEXT_DIM));
                 } else {
                     ui.label(RichText::new("No game matches.").color(TEXT_DIM));
-                    if ui.button("Clear search").clicked() {
+                    if focus_button(ui, "Clear search").clicked() {
                         clear_search = true;
                     }
                 }
@@ -972,7 +978,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             );
             match &app.update {
                 UpdateState::Idle => {
-                    if ui.button("Check for updates").clicked() {
+                    if focus_button(ui, "Check for updates").clicked() {
                         check_updates = true;
                     }
                 }
@@ -984,7 +990,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 }
                 UpdateState::UpToDate => {
                     ui.label("Nimbus is up to date with the latest Deck release.");
-                    if ui.button("Check again").clicked() {
+                    if focus_button(ui, "Check again").clicked() {
                         check_updates = true;
                     }
                 }
@@ -1006,17 +1012,17 @@ fn settings(app: &mut App, ui: &mut Ui) {
                         );
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("View release notes").clicked() {
+                        if focus_button(ui, "View release notes").clicked() {
                             open_release = Some(release.notes_url.clone());
                         }
                         if cfg!(target_os = "linux") {
-                            if ui.button("Download & install").clicked() {
+                            if focus_button(ui, "Download & install").clicked() {
                                 prepare_update = true;
                             }
                         } else {
                             ui.label(RichText::new("Deck installs run on Linux/Steam Deck only.").color(TEXT_DIM));
                         }
-                        if ui.button("Check again").clicked() {
+                        if focus_button(ui, "Check again").clicked() {
                             check_updates = true;
                         }
                     });
@@ -1034,13 +1040,13 @@ fn settings(app: &mut App, ui: &mut Ui) {
                             .color(TEXT_DIM),
                     );
                     ui.horizontal(|ui| {
-                        if ui.button("Confirm install").clicked() {
+                        if focus_button(ui, "Confirm install").clicked() {
                             install_update = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if focus_button(ui, "Cancel").clicked() {
                             cancel_update = true;
                         }
-                        if ui.button("Release notes").clicked() {
+                        if focus_button(ui, "Release notes").clicked() {
                             open_release = Some(release.notes_url.clone());
                         }
                     });
@@ -1060,7 +1066,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 }
                 UpdateState::Failed(error) => {
                     ui.label(RichText::new(error).color(Color32::from_rgb(255, 120, 120)));
-                    if ui.button("Check again").clicked() {
+                    if focus_button(ui, "Check again").clicked() {
                         check_updates = true;
                     }
                 }
@@ -1369,23 +1375,25 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                 &mut menu_present_fps,
                                 &[(0, "Off"), (24, "24"), (30, "30"), (40, "40"), (60, "60")],
                             );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(if confirm_disconnect {
-                                            "Confirm disconnect"
-                                        } else {
-                                            "Disconnect"
-                                        })
-                                        .size(20.0)
-                                        .strong(),
-                                    )
-                                    .fill(Color32::from_rgb(150, 40, 40))
-                                    .min_size(vec2(260.0, 52.0))
-                                    .corner_radius(10.0),
+                            let disconnect = ui.add(
+                                egui::Button::new(
+                                    RichText::new(if confirm_disconnect {
+                                        "Confirm disconnect"
+                                    } else {
+                                        "Disconnect"
+                                    })
+                                    .size(20.0)
+                                    .strong(),
                                 )
-                                .clicked()
-                            {
+                                .fill(Color32::from_rgb(150, 40, 40))
+                                .min_size(vec2(260.0, 52.0))
+                                .corner_radius(10.0),
+                            );
+                            focus_scroll(ui, &disconnect);
+                            if disconnect.has_focus() {
+                                paint_focus_ring(ui.painter(), disconnect.rect, 10.0);
+                            }
+                            if disconnect.clicked() {
                                 if confirm_disconnect {
                                     action = Some("disconnect");
                                 } else {
