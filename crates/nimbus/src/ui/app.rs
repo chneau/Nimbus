@@ -298,7 +298,6 @@ impl App {
             .timeout(Duration::from_secs(30))
             .build()
             .expect("http client");
-        shared.set_dedup(settings.dedup);
         shared.set_present_fps(settings.present_fps);
         let (backend_tx, backend_rx) = unbounded();
         let images = Images::new(
@@ -1256,7 +1255,6 @@ impl App {
             self.toast("Could not save settings. Check disk space and permissions.");
         }
         self.shared.set_deadzone(self.settings.deadzone);
-        self.shared.set_dedup(self.settings.dedup);
         self.shared.set_present_fps(self.settings.present_fps);
         #[cfg(target_os = "linux")]
         if !self.settings.zero_copy {
@@ -1611,7 +1609,6 @@ impl App {
                             mbps = format!("{:.1}", s.net.video_kbps / 1000.0),
                             decoded = s.decode.decoded_frames,
                             skipped = s.decode.skipped_frames,
-                            duplicates = format!("{:.0}%", s.decode.duplicate_ratio * 100.0),
                             zero_copy = s.decode.zero_copy,
                             "stream stats"
                         );
@@ -1620,7 +1617,6 @@ impl App {
                         tracing::debug!(
                             presented_fps = s.fps,
                             stream_fps = format!("{:.1}", s.decode.stream_fps),
-                            source_fps = format!("{:.1}", s.decode.source_fps),
                             target_fps = s.decode.target_fps,
                             latency_ms = format!("{:.1}", s.latency_ms),
                             queue_ms = format!("{:.1}", s.queue_ms),
@@ -1633,11 +1629,6 @@ impl App {
                             decoded = s.decode.decoded_frames,
                             skipped = s.decode.skipped_frames,
                             zero_copy = s.decode.zero_copy,
-                            duplicates = format!("{:.0}%", s.decode.duplicate_ratio * 100.0),
-                            dedup_skipped = s.decode.dedup_skipped,
-                            distance_p50 = format!("{:.2}", s.decode.distance_p50),
-                            distance_p95 = format!("{:.2}", s.decode.distance_p95),
-                            duplicate_threshold = format!("{:.2}", s.decode.duplicate_threshold),
                             target_skipped = s.decode.target_skipped,
                             input_latency_ms = format!("{:.2}", s.net.input_latency_ms),
                             input_latency_avg_ms = format!("{:.2}", s.net.input_latency_avg_ms),

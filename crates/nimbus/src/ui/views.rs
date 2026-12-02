@@ -864,7 +864,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             let s = &mut app.settings;
             ui.add_space(14.0);
             section_title(ui, "Video");
-            ui.label(RichText::new("Presentation, playout, dedup, forced FPS, upscaling and sharpening apply immediately. Fullscreen-on-connect applies next stream.").color(TEXT_DIM));
+            ui.label(RichText::new("Presentation, playout, forced FPS, upscaling and sharpening apply immediately. Fullscreen-on-connect applies next stream.").color(TEXT_DIM));
             let presets: Vec<(Preset, &str)> =
                 Preset::ALL.iter().map(|p| (*p, p.label())).collect();
             let mut preset = s.preset;
@@ -891,12 +891,6 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     (120, "120 ms"),
                     (150, "150 ms"),
                 ],
-            );
-            changed |= choice(
-                ui,
-                "Duplicate frames",
-                &mut s.dedup,
-                &[(true, "Skip"), (false, "Present")],
             );
             changed |= choice(
                 ui,
@@ -1305,7 +1299,6 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     let mut dialog_answer = None;
     let mut menu_playout = app.settings.playout_ms;
     let mut menu_preset = app.settings.preset;
-    let mut menu_dedup = app.settings.dedup;
     let mut menu_present_fps = app.settings.present_fps;
     let s = app.stream.as_ref().unwrap();
     let mut confirm_disconnect = s.confirm_disconnect;
@@ -1368,9 +1361,9 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             }
                             ui.label(
                                 RichText::new(format!(
-                                    "Presented {:.0} fps · source {:.0} fps · decode {:.1} ms · queue {:.1} ms · present {:.1} ms",
+                                    "Presented {:.0} fps · stream {:.0} fps · decode {:.1} ms · queue {:.1} ms · present {:.1} ms",
                                     s.fps,
-                                    s.decode.source_fps,
+                                    s.decode.stream_fps,
                                     s.decode.decode_ms_avg,
                                     s.queue_ms,
                                     s.present_wait_ms
@@ -1423,12 +1416,6 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                                     (120, "120"),
                                     (150, "150"),
                                 ],
-                            );
-                            choice(
-                                ui,
-                                "Duplicates",
-                                &mut menu_dedup,
-                                &[(true, "Skip"), (false, "Present")],
                             );
                             choice(
                                 ui,
@@ -1498,15 +1485,11 @@ fn streaming(app: &mut App, ui: &mut Ui) {
     if playout_changed {
         app.settings.playout_ms = menu_playout;
     }
-    let dedup_changed = menu_dedup != app.settings.dedup;
-    if dedup_changed {
-        app.settings.dedup = menu_dedup;
-    }
     let fps_changed = menu_present_fps != app.settings.present_fps;
     if fps_changed {
         app.settings.present_fps = menu_present_fps;
     }
-    if preset_changed || playout_changed || dedup_changed || fps_changed {
+    if preset_changed || playout_changed || fps_changed {
         app.save_settings();
     }
     match action {
@@ -1611,24 +1594,10 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
             String::new()
         },
         format!(
-            "frames  {} decoded · {} skipped · {} hidden · {} dedup · {} fps-cap",
-            d.decoded_frames,
-            d.skipped_frames,
-            d.dropped_for_keyframe,
-            d.dedup_skipped,
-            d.target_skipped
+            "frames  {} decoded · {} skipped · {} hidden · {} fps-cap",
+            d.decoded_frames, d.skipped_frames, d.dropped_for_keyframe, d.target_skipped
         ),
     ];
-    if d.stream_fps > 0.0 {
-        lines.push(format!(
-            "source  {:.0} fps · {:.0}% dup · dist {:.2}/{:.2} · thr {:.2}",
-            d.source_fps,
-            d.duplicate_ratio * 100.0,
-            d.distance_p50,
-            d.distance_p95,
-            d.duplicate_threshold
-        ));
-    }
     lines.push(format!(
         "target  {}",
         if app.settings.present_fps == 0 {

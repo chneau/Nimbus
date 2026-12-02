@@ -1,8 +1,6 @@
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,93 +136,6 @@ impl DmaBufImage {
     pub fn plane_count(&self) -> usize {
         self.planes.iter().flatten().count()
     }
-
-    pub fn fingerprint(&self) -> Option<FrameSignature> {
-        let plane = self.planes().next()?;
-        let page = 4096usize;
-        let offset = plane.offset as usize;
-        let base = offset & !(page - 1);
-        let delta = offset - base;
-        let width = plane.width as usize;
-        let height = plane.height as usize;
-        let len = delta + plane.stride as usize * height;
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                plane.fd.as_raw_fd(),
-                base as libc::off_t,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return None;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>().add(delta), len - delta) };
-        let signature = block_means(bytes, plane.stride as usize, width, height);
-        unsafe {
-            libc::munmap(ptr, len);
-        }
-        Some(signature)
-    }
-}
-
-pub const BLOCK_GRID: usize = 16;
-const BLOCK_SAMPLES: usize = 8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FrameSignature {
-    luma: [u8; BLOCK_GRID * BLOCK_GRID],
-}
-
-impl FrameSignature {
-    pub fn distance(self, other: Self) -> f32 {
-        let total: u32 = self
-            .luma
-            .iter()
-            .zip(other.luma.iter())
-            .map(|(a, b)| a.abs_diff(*b) as u32)
-            .sum();
-        total as f32 / (BLOCK_GRID * BLOCK_GRID) as f32
-    }
-}
-
-pub(super) fn block_means(
-    bytes: &[u8],
-    stride: usize,
-    width: usize,
-    height: usize,
-) -> FrameSignature {
-    let mut luma = [0u8; BLOCK_GRID * BLOCK_GRID];
-    if width == 0 || height == 0 || stride == 0 {
-        return FrameSignature { luma };
-    }
-    for by in 0..BLOCK_GRID {
-        let y0 = by * height / BLOCK_GRID;
-        let y1 = ((by + 1) * height / BLOCK_GRID).max(y0 + 1).min(height);
-        for bx in 0..BLOCK_GRID {
-            let x0 = bx * width / BLOCK_GRID;
-            let x1 = ((bx + 1) * width / BLOCK_GRID).max(x0 + 1).min(width);
-            let mut sum = 0u32;
-            for sy in 0..BLOCK_SAMPLES {
-                let y = y0 + sy * (y1 - y0) / BLOCK_SAMPLES;
-                let row_start = y * stride;
-                if row_start >= bytes.len() {
-                    continue;
-                }
-                let row = &bytes[row_start..(row_start + stride).min(bytes.len())];
-                for sx in 0..BLOCK_SAMPLES {
-                    let x = x0 + sx * (x1 - x0) / BLOCK_SAMPLES;
-                    if x < row.len() {
-                        sum += row[x] as u32;
-                    }
-                }
-            }
-            luma[by * BLOCK_GRID + bx] = (sum / (BLOCK_SAMPLES * BLOCK_SAMPLES) as u32) as u8;
-        }
-    }
-    FrameSignature { luma }
 }
 
 pub struct VideoFrame {
@@ -254,24 +165,6 @@ impl VideoFrame {
             FrameImage::DmaBuf(_) => true,
             #[cfg(target_os = "macos")]
             FrameImage::PixelBuffer(_) => true,
-        }
-    }
-
-    pub fn fingerprint(&self) -> Option<FrameSignature> {
-        match &self.image {
-            FrameImage::Cpu(c) => {
-                let plane = c.planes().first()?;
-                Some(block_means(
-                    c.plane(0),
-                    plane.stride,
-                    plane.width as usize,
-                    plane.height as usize,
-                ))
-            }
-            #[cfg(target_os = "linux")]
-            FrameImage::DmaBuf(d) => d.fingerprint(),
-            #[cfg(target_os = "macos")]
-            FrameImage::PixelBuffer(p) => p.fingerprint(),
         }
     }
 }

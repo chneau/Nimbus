@@ -54,10 +54,6 @@ depending on vsync phase. The stats overlay (F1) shows the live breakdown
 * Keyboard fallback when no controller is connected (Greenlight layout:
   Enter=A, Backspace=B, X, Y, arrows=D-pad, WASD=left stick, `[`/`]`=bumpers,
   `-`/`=`=triggers, M=Menu, V=View, N=Nexus).
-* **Duplicate-frame suppression**: a cheap block-mean luma fingerprint
-  recognizes cadence duplicates (30 fps titles on a 60 fps stream) and skips
-  presenting them. The stats overlay (F1) reports presented, stream and source
-  fps, duplicate ratio and distance; Settings → Duplicate frames can disable it.
 * **Forced presentation FPS** (Off/24/30/40/60): caps presentation independently
   of decode; useful for a 30 fps target on a 60 fps stream.
 * Hotkeys: **F1** stats, **F11** fullscreen, **Esc/F10** menu.
@@ -166,7 +162,6 @@ Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and sessio
 | Preset | Low latency (30 ms, mailbox, sharpening 0.25), Balanced (50 ms, mailbox, 0.35), Smooth (80 ms, V-Sync, 0.45) |
 | Playout buffer | Off / 30 / 50 / 80 / 120 / 150 ms; `NIMBUS_PLAYOUT_MS` overrides it at stream start |
 | Presentation | Low latency (mailbox when available, else V-Sync with one frame in flight), V-Sync (two frames, smoothest), Immediate (lowest latency, may tear) |
-| Duplicate frames | Skip (default) presents only changed decoded frames; Present passes every decoded frame through |
 | Forced presentation FPS | Off (auto) / 24 / 30 / 40 / 60; decode continues, presentation is paced to the target |
 | Upscaling | Off, or FSR1-style EASU + RCAS when the stream is smaller than the display; applies live |
 | Sharpening | contrast-adaptive sharpening strength; RCAS strength when upscaling |
@@ -178,9 +173,8 @@ Logging redacts auth tokens, HTTP bodies, SDP/ICE candidate contents, and sessio
 | Stick deadzone | applies live |
 | Audio buffer | 20/40/60/100 ms jitter target, applies next stream; output callback requests 5 ms, 48 kHz Opus with resampling when the device differs |
 
-The stats overlay distinguishes presented, stream and detected source fps,
-and shows the duplicate distance distribution/threshold. It also reports
-queue, decode, render (with surface wait) and present wait, plus
+The stats overlay distinguishes presented, stream and target fps. It also
+reports queue, decode, render (with surface wait) and present wait, plus
 controller app-event→packet latency (last/avg/max, samples, coalesced,
 dropped) and audio target/device/queue latency with underrun/overrun/xrun
 counters. It shows
@@ -240,15 +234,10 @@ scripts/        build-ffmpeg.sh (Deck build), mock-media.sh, mock.sh
 * No rumble: the controller library (gilrs) can't drive it on macOS.
   Controllers are read through IOKit HID (Mac) / evdev (Deck) with the SDL
   GameControllerDB mappings (Xbox, DualShock 4, DualSense, Switch Pro, …).
-* Duplicate detection samples the decoded luma plane as 16×16 block means
-  (8×8 samples per block), with a 0.10 enter / 0.25 exit distance hysteresis.
-  It stays cheap at 1080p; on macOS it briefly locks the IOSurface base
-  address, and on the Deck the DMA-BUF mapping is best-effort. If a buffer
-  cannot be mapped, that stream is presented without suppression.
 * The Settings screen shows an active `NIMBUS_PLAYOUT_MS` override. Advanced
   options are grouped separately; zero-copy and start-fullscreen are next-stream
-  / next-launch settings, while playout, presentation, dedup, forced FPS,
-  upscaling and sharpening apply live.
+  / next-launch settings, while playout, presentation, forced FPS, upscaling
+  and sharpening apply live.
 * The Steam Deck still uses FFmpeg (H.264 + VA-API only). The DMA-BUF import
   path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF`; when it is present the
   decoder tries VA-API → DRM PRIME → Vulkan, and when it is absent or a map

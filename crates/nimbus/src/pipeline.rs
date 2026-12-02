@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use nimbus_media::audio::{CHANNELS, OpusDecoder, SAMPLE_RATE};
-use nimbus_media::video::{FrameSignature, VideoDecoder, VideoFrame};
+use nimbus_media::video::{VideoDecoder, VideoFrame};
 use parking_lot::Mutex;
 use xcloud::stream::{Command, EncodedAudioPacket, EncodedVideoFrame, StreamEvent};
 
@@ -17,8 +17,6 @@ pub use crate::audio_out::AudioStatsSnapshot;
 const KEYFRAME_WAIT: Duration = Duration::from_millis(700);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(250);
 const STALL_RESET: Duration = Duration::from_secs(3);
-const DUPLICATE_ENTER: f32 = 0.10;
-const DUPLICATE_EXIT: f32 = 0.25;
 const TARGET_TOLERANCE: Duration = Duration::from_millis(2);
 
 pub struct DecodedPicture {
@@ -41,12 +39,6 @@ pub struct DecodeStats {
     pub height: u32,
     pub zero_copy: bool,
     pub stream_fps: f32,
-    pub source_fps: f32,
-    pub duplicate_ratio: f32,
-    pub dedup_skipped: u64,
-    pub distance_p50: f32,
-    pub distance_p95: f32,
-    pub duplicate_threshold: f32,
     pub target_fps: u32,
     pub target_skipped: u64,
 }
@@ -158,11 +150,7 @@ fn video_thread(
     let mut last_output = Instant::now();
     let mut last_reset: Option<Instant> = None;
     let mut avg = 0f32;
-    let mut last_signature: Option<FrameSignature> = None;
-    let mut last_dimensions = None;
-    let mut last_was_duplicate = false;
-    let mut samples: VecDeque<(Instant, bool)> = VecDeque::new();
-    let mut distances: VecDeque<(Instant, f32)> = VecDeque::new();
+    let mut samples: VecDeque<Instant> = VecDeque::new();
     let mut target_next: Option<Instant> = None;
     let mut target_fps = 0u32;
 
@@ -225,52 +213,16 @@ fn video_thread(
                 } else {
                     avg * 0.95 + ms * 0.05
                 };
-                let dimensions = (frame.width, frame.height);
-                if last_dimensions != Some(dimensions) {
-                    last_signature = None;
-                    last_was_duplicate = false;
-                    last_dimensions = Some(dimensions);
-                }
-                let dedup = shared.dedup();
-                let signature = if dedup { frame.fingerprint() } else { None };
-                let distance = match (signature, last_signature) {
-                    (Some(current), Some(previous)) => Some(current.distance(previous)),
-                    _ => None,
-                };
-                let threshold = if last_was_duplicate {
-                    DUPLICATE_EXIT
-                } else {
-                    DUPLICATE_ENTER
-                };
-                let duplicate = dedup && distance.is_some_and(|d| d <= threshold);
-                if dedup {
-                    last_signature = signature;
-                    last_was_duplicate = duplicate;
-                } else {
-                    last_signature = None;
-                    last_was_duplicate = false;
-                }
-                samples.push_back((decoded, duplicate));
-                if let Some(distance) = distance {
-                    distances.push_back((decoded, distance));
-                }
+                samples.push_back(decoded);
                 let cutoff = decoded
                     .checked_sub(Duration::from_secs(2))
                     .unwrap_or(decoded);
-                while samples.front().is_some_and(|(t, _)| *t < cutoff) {
+                while samples.front().is_some_and(|t| *t < cutoff) {
                     samples.pop_front();
                 }
-                while distances.front().is_some_and(|(t, _)| *t < cutoff) {
-                    distances.pop_front();
-                }
                 let sample_count = samples.len();
-                let duplicates = if dedup {
-                    samples.iter().filter(|(_, d)| *d).count()
-                } else {
-                    0
-                };
                 let stream_fps = if sample_count > 1 {
-                    let first = samples.front().map(|(t, _)| *t).unwrap_or(decoded);
+                    let first = samples.front().copied().unwrap_or(decoded);
                     let secs = decoded.saturating_duration_since(first).as_secs_f32();
                     if secs > 0.0 {
                         sample_count as f32 / secs
@@ -280,37 +232,12 @@ fn video_thread(
                 } else {
                     0.0
                 };
-                let mut distance_values = [0f32; 256];
-                let distance_count = distances.len().min(distance_values.len());
-                for (slot, (_, distance)) in distance_values.iter_mut().zip(
-                    distances
-                        .iter()
-                        .skip(distances.len().saturating_sub(distance_count)),
-                ) {
-                    *slot = *distance;
-                }
-                distance_values[..distance_count].sort_unstable_by(f32::total_cmp);
-                let distance_at = |q: f32| {
-                    if !dedup || distance_count == 0 {
-                        0.0
-                    } else {
-                        distance_values[((distance_count - 1) as f32 * q) as usize]
-                    }
-                };
-                let duplicate_ratio = if dedup && sample_count > 0 {
-                    duplicates as f32 / sample_count as f32
-                } else {
-                    0.0
-                };
-                let source_fps = stream_fps * (1.0 - duplicate_ratio);
                 let present_target = shared.present_fps();
                 if target_fps != present_target {
                     target_fps = present_target;
                     target_next = None;
                 }
-                let target_skipped = if duplicate && shared.dedup() {
-                    false
-                } else if target_fps > 0 && target_fps as f32 + 1.0 < source_fps {
+                let target_skipped = if target_fps > 0 && target_fps as f32 + 1.0 < stream_fps {
                     let interval = Duration::from_secs_f64(1.0 / target_fps as f64);
                     let mut next = target_next.unwrap_or(decoded);
                     if decoded + TARGET_TOLERANCE < next {
@@ -335,21 +262,10 @@ fn video_thread(
                     s.height = frame.height;
                     s.zero_copy = frame.is_zero_copy();
                     s.stream_fps = stream_fps;
-                    s.duplicate_ratio = duplicate_ratio;
-                    s.source_fps = source_fps;
-                    s.distance_p50 = distance_at(0.50);
-                    s.distance_p95 = distance_at(0.95);
-                    s.duplicate_threshold = threshold;
                     s.target_fps = target_fps;
-                    if duplicate && shared.dedup() {
-                        s.dedup_skipped += 1;
-                    }
                     if target_skipped {
                         s.target_skipped += 1;
                     }
-                }
-                if duplicate && shared.dedup() {
-                    continue;
                 }
                 if target_skipped {
                     continue;
