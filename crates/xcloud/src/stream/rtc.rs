@@ -1118,6 +1118,7 @@ impl Driver {
             Some(MessageEvent::HandshakeAck) => {
                 tracing::info!("message handshake acknowledged; starting input");
                 self.handshake_done = true;
+                self.last_video = Instant::now();
                 self.send(
                     ChannelKind::Control,
                     false,

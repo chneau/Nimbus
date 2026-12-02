@@ -27,6 +27,7 @@ pub struct Images {
 
 const MAX_SIDE: u32 = 360;
 const MAX_SLOTS: usize = 64;
+const MAX_IN_FLIGHT: usize = 12;
 
 fn cache_name(url: &str) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -84,7 +85,14 @@ impl Images {
 
     fn evict(&mut self) {
         while self.slots.len() > MAX_SLOTS {
-            let Some(url) = self.order.pop_front() else {
+            let Some(index) = self
+                .order
+                .iter()
+                .position(|url| !matches!(self.slots.get(url), Some(Slot::Loading)))
+            else {
+                break;
+            };
+            let Some(url) = self.order.remove(index) else {
                 break;
             };
             self.slots.remove(&url);
@@ -97,6 +105,15 @@ impl Images {
 
     pub fn prefetch(&mut self, url: &str) {
         if self.slots.contains_key(url) {
+            return;
+        }
+        if self
+            .slots
+            .values()
+            .filter(|slot| matches!(slot, Slot::Loading))
+            .count()
+            >= MAX_IN_FLIGHT
+        {
             return;
         }
         self.slots.insert(url.to_owned(), Slot::Loading);

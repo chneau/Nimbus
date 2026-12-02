@@ -143,15 +143,33 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        let settings: Self = std::fs::read(path)
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        settings.normalized()
+        let Some(data) = std::fs::read(path).ok() else {
+            return Self::default();
+        };
+        match serde_json::from_slice::<Self>(&data) {
+            Ok(settings) => settings.normalized(),
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "settings are invalid; keeping a backup and using defaults"
+                );
+                let backup = path.with_extension("json.invalid");
+                if let Err(error) = std::fs::rename(path, &backup) {
+                    tracing::warn!(
+                        path = %backup.display(),
+                        %error,
+                        "could not back up invalid settings"
+                    );
+                }
+                Self::default()
+            }
+        }
     }
 
     fn normalized(mut self) -> Self {
         self.playout_ms = self.playout_ms.min(150);
+        self.max_bitrate_mbps = self.max_bitrate_mbps.min(200_000);
         self.audio_buffer_ms = self.audio_buffer_ms.clamp(10, 200);
         self.deadzone = self.deadzone.clamp(0.0, 0.5);
         self.sharpness = self.sharpness.clamp(0.0, 1.0);
@@ -173,8 +191,14 @@ impl Settings {
         }
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, path)
+        let result = (|| {
+            std::fs::write(&tmp, data)?;
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 

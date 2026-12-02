@@ -941,6 +941,9 @@ impl Renderer {
     }
 
     pub fn set_upscaling(&mut self, upscaling: Upscaling) {
+        if upscaling != Upscaling::Fsr {
+            self.fsr = None;
+        }
         self.upscaling = upscaling;
     }
 
@@ -1138,16 +1141,18 @@ impl Renderer {
 
         let fsr_plan = if draw_video && self.upscaling == Upscaling::Fsr {
             self.video.as_ref().and_then(|v| {
-                if v.width >= self.config.width && v.height >= self.config.height {
-                    return None;
-                }
                 let (sw, sh) = (self.config.width as f32, self.config.height as f32);
                 let scale = (sw / v.width as f32).min(sh / v.height as f32);
                 let (w, h) = (v.width as f32 * scale, v.height as f32 * scale);
+                let dst_width = w.round().max(1.0) as u32;
+                let dst_height = h.round().max(1.0) as u32;
+                if dst_width <= v.width || dst_height <= v.height {
+                    return None;
+                }
                 let (x, y) = ((sw - w) / 2.0, (sh - h) / 2.0);
                 Some(FsrPlan {
                     src: (v.width, v.height),
-                    dst: (w.round().max(1.0) as u32, h.round().max(1.0) as u32),
+                    dst: (dst_width, dst_height),
                     x: x.floor(),
                     y: y.floor(),
                     w: w.round(),

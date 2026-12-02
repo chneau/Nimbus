@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, bounded, select};
 use egui::{Event, FocusDirection, Key, Modifiers, MouseWheelSource, TouchPhase};
 
-use self::app::App;
+use self::app::{App, Screen};
 use crate::pipeline::DecodedPicture;
 use crate::render::Renderer;
 use crate::settings::{Paths, Settings};
@@ -185,6 +185,8 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             } else {
                 Duration::from_millis(20)
             });
+        } else if matches!(app.screen, Screen::Connecting(_)) {
+            timeout = timeout.min(Duration::from_millis(50));
         }
 
         let mut woke = false;
@@ -231,7 +233,7 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
                     woke = true;
                 }
                 UiMsg::ToggleStats => {
-                    app.show_stats = !app.show_stats;
+                    app.settings.show_stats = !app.settings.show_stats;
                     woke = true;
                 }
                 UiMsg::AppResumed => {

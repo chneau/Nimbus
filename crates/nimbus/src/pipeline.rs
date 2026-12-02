@@ -231,7 +231,8 @@ fn video_thread(
                     last_was_duplicate = false;
                     last_dimensions = Some(dimensions);
                 }
-                let signature = frame.fingerprint();
+                let dedup = shared.dedup();
+                let signature = if dedup { frame.fingerprint() } else { None };
                 let distance = match (signature, last_signature) {
                     (Some(current), Some(previous)) => Some(current.distance(previous)),
                     _ => None,
@@ -241,9 +242,14 @@ fn video_thread(
                 } else {
                     DUPLICATE_ENTER
                 };
-                let duplicate = distance.is_some_and(|d| d <= threshold);
-                last_signature = signature;
-                last_was_duplicate = duplicate;
+                let duplicate = dedup && distance.is_some_and(|d| d <= threshold);
+                if dedup {
+                    last_signature = signature;
+                    last_was_duplicate = duplicate;
+                } else {
+                    last_signature = None;
+                    last_was_duplicate = false;
+                }
                 samples.push_back((decoded, duplicate));
                 if let Some(distance) = distance {
                     distances.push_back((decoded, distance));
@@ -258,7 +264,11 @@ fn video_thread(
                     distances.pop_front();
                 }
                 let sample_count = samples.len();
-                let duplicates = samples.iter().filter(|(_, d)| *d).count();
+                let duplicates = if dedup {
+                    samples.iter().filter(|(_, d)| *d).count()
+                } else {
+                    0
+                };
                 let stream_fps = if sample_count > 1 {
                     let first = samples.front().map(|(t, _)| *t).unwrap_or(decoded);
                     let secs = decoded.saturating_duration_since(first).as_secs_f32();
@@ -281,13 +291,13 @@ fn video_thread(
                 }
                 distance_values[..distance_count].sort_unstable_by(f32::total_cmp);
                 let distance_at = |q: f32| {
-                    if distance_count == 0 {
+                    if !dedup || distance_count == 0 {
                         0.0
                     } else {
                         distance_values[((distance_count - 1) as f32 * q) as usize]
                     }
                 };
-                let duplicate_ratio = if sample_count > 0 {
+                let duplicate_ratio = if dedup && sample_count > 0 {
                     duplicates as f32 / sample_count as f32
                 } else {
                     0.0

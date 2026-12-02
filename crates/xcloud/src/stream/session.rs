@@ -87,6 +87,7 @@ pub struct StreamSession {
     api: GssvApi,
     keepalive: tokio::task::JoinHandle<()>,
     thread: Option<std::thread::JoinHandle<()>>,
+    stopped: bool,
 }
 
 impl StreamSession {
@@ -100,6 +101,7 @@ impl StreamSession {
         if let Err(e) = self.api.stop(&self.info).await {
             tracing::warn!("failed to stop session: {e}");
         }
+        self.stopped = true;
         if let Some(t) = self.thread.take() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
@@ -114,6 +116,17 @@ impl Drop for StreamSession {
     fn drop(&mut self) {
         self.handle.send(Command::Shutdown);
         self.keepalive.abort();
+        if !self.stopped {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let api = self.api.clone();
+                let info = self.info.clone();
+                handle.spawn(async move {
+                    let _ = api.stop(&info).await;
+                });
+            } else {
+                tracing::warn!("stream session dropped without a running runtime");
+            }
+        }
     }
 }
 
@@ -233,6 +246,7 @@ pub async fn start_stream(
     progress(SessionProgress::Created(info.clone()));
     if cancel.load(Ordering::Relaxed) {
         let _ = api.stop(&info).await;
+        stop_guard.disarm();
         return Err(Error::Session("Cancelled".into()));
     }
 
@@ -243,6 +257,7 @@ pub async fn start_stream(
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = api.stop(&info).await;
+            stop_guard.disarm();
             return Err(Error::Session("Cancelled".into()));
         }
         let state = match api.session_state(&info).await {
@@ -310,6 +325,7 @@ pub async fn start_stream(
 
     if cancel.load(Ordering::Relaxed) {
         let _ = api.stop(&info).await;
+        stop_guard.disarm();
         return Err(Error::Session("Cancelled".into()));
     }
     progress(SessionProgress::Negotiating);
@@ -345,6 +361,7 @@ pub async fn start_stream(
     let exchange = api.exchange_sdp(&info, &offer_sdp).await?;
     if cancel.load(Ordering::Relaxed) {
         let _ = api.stop(&info).await;
+        stop_guard.disarm();
         return Err(Error::Session("Cancelled".into()));
     }
     let answer_sdp = exchange.sdp;
@@ -392,6 +409,7 @@ pub async fn start_stream(
     let remote_json = api.exchange_ice(&info, &local_json).await?;
     if cancel.load(Ordering::Relaxed) {
         let _ = api.stop(&info).await;
+        stop_guard.disarm();
         return Err(Error::Session("Cancelled".into()));
     }
     let has_v6 = sockets.iter().any(|s| s.local.is_ipv6());
@@ -472,5 +490,6 @@ pub async fn start_stream(
         api,
         keepalive,
         thread: Some(thread),
+        stopped: false,
     })
 }

@@ -257,6 +257,7 @@ pub struct App {
     pub search: String,
     pub show_all_games: bool,
     pub stream: Option<ActiveStream>,
+    cleanup: Vec<tokio::task::JoinHandle<()>>,
     recovery: Option<Recovery>,
     reauth_target: Option<StreamTarget>,
     next_stream_id: u64,
@@ -267,7 +268,6 @@ pub struct App {
     pub toast: Option<(String, Instant)>,
     pub gamepads: Vec<(u8, String)>,
     pub mock: Option<String>,
-    pub show_stats: bool,
     pub update: UpdateState,
     pub quit: bool,
     pub renderer_info: String,
@@ -307,7 +307,6 @@ impl App {
             paths.cache_dir.join("images"),
             wake,
         );
-        let show_stats = settings.show_stats;
         let mut app = Self {
             rt,
             http,
@@ -329,6 +328,7 @@ impl App {
             search: String::new(),
             show_all_games: false,
             stream: None,
+            cleanup: Vec::new(),
             recovery: None,
             reauth_target: None,
             next_stream_id: 1,
@@ -339,7 +339,6 @@ impl App {
             toast: None,
             gamepads: Vec::new(),
             mock: std::env::var("NIMBUS_MOCK").ok(),
-            show_stats,
             update: UpdateState::Idle,
             quit: false,
             renderer_info: String::new(),
@@ -680,6 +679,10 @@ impl App {
         if self.stream.is_some() {
             return;
         }
+        if matches!(self.update, UpdateState::Installing) {
+            self.toast("Wait for the update to finish before starting a stream.");
+            return;
+        }
         let attempt = self.recovery.as_ref().map_or(0, |r| r.attempt);
         let id = self.next_stream_id;
         self.next_stream_id += 1;
@@ -727,6 +730,7 @@ impl App {
         let tx = self.backend_tx.clone();
         let waker = self.images.waker();
         let created2 = created.clone();
+        let created3 = created.clone();
         let target2 = target.clone();
         let task = self.rt.spawn(async move {
             let result = async {
@@ -803,6 +807,9 @@ impl App {
                 .await
             }
             .await;
+            if result.is_err() {
+                *created3.lock() = None;
+            }
             let _ = tx.send(Backend::StreamStarted(
                 id,
                 result.map_err(|e| StreamFailure::from_error(&e)),
@@ -864,20 +871,24 @@ impl App {
             .menu_open
             .store(false, std::sync::atomic::Ordering::Relaxed);
         s.cancel.store(true, Ordering::Relaxed);
-        if let Some(task) = s.task.take() {
-            self.rt.spawn(async move {
-                let _ = task.await;
-            });
-        }
+        let task = s.task.take();
         let session = s.session.take();
-        let created = s.created.lock().take();
-        self.rt.spawn(async move {
+        let created = s.created.clone();
+        let cleanup = self.rt.spawn(async move {
+            if let Some(task) = task {
+                let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            }
             if let Some(session) = session {
                 session.stop().await;
-            } else if let Some((api, info)) = created {
-                let _ = api.stop(&info).await;
+            } else {
+                let created = created.lock().take();
+                if let Some((api, info)) = created {
+                    let _ = api.stop(&info).await;
+                }
             }
         });
+        self.cleanup.retain(|handle| !handle.is_finished());
+        self.cleanup.push(cleanup);
         let video = s.video.take();
         let audio = s.audio.take();
         std::thread::spawn(move || {
@@ -1065,6 +1076,9 @@ impl App {
     }
 
     fn tick_recovery(&mut self) {
+        if matches!(self.update, UpdateState::Installing) {
+            return;
+        }
         if let Screen::Connecting(c) = &self.screen
             && self.stream.is_some()
             && c.started.elapsed() > CONNECT_TIMEOUT
@@ -1093,32 +1107,54 @@ impl App {
             recovery.next_at = Instant::now();
             return;
         }
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|s| s.menu_open || s.dialog.is_some())
+        {
+            return;
+        }
         if matches!(self.screen, Screen::Streaming) && self.video_stalled(Duration::from_secs(2)) {
             self.begin_recovery("Connection lost after resume.".into());
         }
     }
 
     pub fn shutdown(&mut self) {
-        let Some(mut s) = self.stream.take() else {
-            return;
-        };
-        *self.shared.stream.lock() = None;
-        s.cancel.store(true, Ordering::Relaxed);
-        let task = s.task.take();
-        let session = s.session.take();
-        let created = s.created.lock().take();
+        let mut active = self.stream.take();
+        if let Some(s) = &mut active {
+            *self.shared.stream.lock() = None;
+            self.shared
+                .menu_open
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            s.cancel.store(true, Ordering::Relaxed);
+        }
+        let cleanup = std::mem::take(&mut self.cleanup);
+        let backend_rx = self.backend_rx.clone();
         self.rt.block_on(async move {
-            if let Some(task) = task {
-                let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+            for handle in cleanup {
+                let _ = handle.await;
             }
-            let stop = async {
+            if let Some(mut s) = active {
+                let task = s.task.take();
+                let session = s.session.take();
+                let created = s.created.clone();
+                if let Some(task) = task {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+                }
                 if let Some(session) = session {
                     session.stop().await;
-                } else if let Some((api, info)) = created {
-                    let _ = api.stop(&info).await;
+                } else {
+                    let created = created.lock().take();
+                    if let Some((api, info)) = created {
+                        let _ = api.stop(&info).await;
+                    }
                 }
-            };
-            let _ = tokio::time::timeout(Duration::from_secs(3), stop).await;
+            }
+            while let Ok(msg) = backend_rx.try_recv() {
+                if let Backend::StreamStarted(_, Ok(session)) = msg {
+                    session.stop().await;
+                }
+            }
         });
     }
 
@@ -1229,9 +1265,12 @@ impl App {
             nimbus_media::video::set_dmabuf_supported(true);
         }
         if let Some(session) = self.stream.as_ref().and_then(|s| s.session.as_ref()) {
-            session
-                .handle
-                .send(Command::SetPlayout(self.settings.playout_ms));
+            let playout = std::env::var("NIMBUS_PLAYOUT_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(self.settings.playout_ms)
+                .min(500);
+            session.handle.send(Command::SetPlayout(playout));
         }
     }
 
@@ -1620,6 +1659,12 @@ impl App {
         if let Some(reason) = disconnect {
             self.begin_recovery(reason);
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

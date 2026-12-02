@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ const RELEASES_URL: &str = "https://api.github.com/repos/chneau/Nimbus/releases?
 const TARBALL_NAME: &str = "nimbus-linux-x86_64.tar.gz";
 const CHECKSUMS_NAME: &str = "SHA256SUMS";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_UPDATE_BINARY: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -217,10 +219,13 @@ fn extract_binary(archive: &Path, staging: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("Could not read update path: {e}"))?
             .into_owned();
         if path.components().count() != 1
-            || path.file_name().is_none()
             || path.file_name() != Some(std::ffi::OsStr::new("nimbus"))
         {
             continue;
+        }
+        let size = entry.header().size().unwrap_or(0);
+        if !(4096..=MAX_UPDATE_BINARY).contains(&size) {
+            return Err(format!("Update binary has an invalid size: {size} bytes."));
         }
         let output = staging.join("nimbus");
         let mut file = std::fs::File::create(&output)
@@ -229,12 +234,22 @@ fn extract_binary(archive: &Path, staging: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("Could not extract installed binary: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("Could not flush installed binary: {e}"))?;
+        let mut magic = [0u8; 4];
+        std::fs::File::open(&output)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .map_err(|e| format!("Could not validate installed binary: {e}"))?;
+        if magic != *b"\x7fELF" {
+            return Err("Update binary is not a Linux executable.".into());
+        }
         return Ok(output);
     }
     Err("Update archive has no nimbus binary".to_owned())
 }
 
 fn install_dir() -> Result<PathBuf, String> {
+    if let Some(base) = std::env::var_os("NIMBUS_HOME") {
+        return Ok(PathBuf::from(base).join("Applications").join("nimbus"));
+    }
     let dirs = directories::BaseDirs::new()
         .ok_or_else(|| "Could not locate the home directory.".to_owned())?;
     Ok(dirs.home_dir().join("Applications").join("nimbus"))
@@ -246,21 +261,28 @@ fn install_binary(source: &Path, target: &Path) -> Result<(), String> {
         .ok_or_else(|| "Invalid install path.".to_owned())?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("Could not create Applications directory: {e}"))?;
-    let temporary = parent.join(".nimbus.new");
-    std::fs::copy(source, &temporary).map_err(|e| format!("Could not stage new binary: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Could not set executable permissions: {e}"))?;
+    let temporary = parent.join(format!(".nimbus.new-{}", std::process::id()));
+    let result = (|| {
+        std::fs::copy(source, &temporary)
+            .map_err(|e| format!("Could not stage new binary: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Could not set executable permissions: {e}"))?;
+        }
+        std::fs::rename(&temporary, target)
+            .map_err(|e| format!("Could not replace {}: {e}", target.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
     }
-    std::fs::rename(&temporary, target)
-        .map_err(|e| format!("Could not replace {}: {e}", target.display()))?;
-    Ok(())
+    result
 }
 
 pub async fn install(release: &Release, cache: &Path) -> Result<PathBuf, String> {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err("Deck builds can only be installed on Linux/Steam Deck.".into());
     }
     let client = reqwest::Client::builder()
@@ -268,33 +290,56 @@ pub async fn install(release: &Release, cache: &Path) -> Result<PathBuf, String>
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .map_err(|e| format!("Could not create update client: {e}"))?;
-    let directory = cache.join("updates").join(safe_tag(&release.tag));
+    let directory =
+        cache
+            .join("updates")
+            .join(format!("{}-{}", safe_tag(&release.tag), std::process::id()));
     tokio::fs::create_dir_all(&directory)
         .await
         .map_err(|e| format!("Could not create update directory: {e}"))?;
-    let archive = directory.join(TARBALL_NAME);
-    let actual = download(&client, &release.tarball_url, &archive).await?;
-    let checksums = fetch_text(&client, &release.checksums_url).await?;
-    let expected = expected_checksum(&checksums)
-        .ok_or_else(|| format!("{CHECKSUMS_NAME} has no checksum for {TARBALL_NAME}."))?;
-    if actual != expected {
-        let _ = tokio::fs::remove_file(&archive).await;
-        return Err("Downloaded update failed SHA-256 verification.".into());
-    }
-    let staging = directory.join("staging");
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    let archive_for_extract = archive.clone();
-    let staging_for_extract = staging.clone();
-    let binary = tokio::task::spawn_blocking(move || {
-        extract_binary(&archive_for_extract, &staging_for_extract)
-    })
-    .await
-    .map_err(|e| format!("Update extraction stopped: {e}"))??;
-    let target = install_dir()?;
-    let target_for_install = target.clone();
-    tokio::task::spawn_blocking(move || install_binary(&binary, &target_for_install))
+    let result: Result<PathBuf, String> = async {
+        let archive = directory.join(TARBALL_NAME);
+        let pending = directory.join(format!(".{TARBALL_NAME}.part"));
+        let actual = match download(&client, &release.tarball_url, &pending).await {
+            Ok(hash) => hash,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&pending).await;
+                return Err(e);
+            }
+        };
+        let checksums = match fetch_text(&client, &release.checksums_url).await {
+            Ok(text) => text,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&pending).await;
+                return Err(e);
+            }
+        };
+        let expected = expected_checksum(&checksums)
+            .ok_or_else(|| format!("{CHECKSUMS_NAME} has no checksum for {TARBALL_NAME}."))?;
+        if actual != expected {
+            let _ = tokio::fs::remove_file(&pending).await;
+            return Err("Downloaded update failed SHA-256 verification.".into());
+        }
+        tokio::fs::rename(&pending, &archive)
+            .await
+            .map_err(|e| format!("Could not store verified update: {e}"))?;
+        let staging = directory.join("staging");
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let archive_for_extract = archive.clone();
+        let staging_for_extract = staging.clone();
+        let binary = tokio::task::spawn_blocking(move || {
+            extract_binary(&archive_for_extract, &staging_for_extract)
+        })
         .await
-        .map_err(|e| format!("Update install stopped: {e}"))??;
+        .map_err(|e| format!("Update extraction stopped: {e}"))??;
+        let target = install_dir()?;
+        let target_for_install = target.clone();
+        tokio::task::spawn_blocking(move || install_binary(&binary, &target_for_install))
+            .await
+            .map_err(|e| format!("Update install stopped: {e}"))??;
+        Ok(target)
+    }
+    .await;
     let _ = tokio::fs::remove_dir_all(&directory).await;
-    Ok(target)
+    result
 }

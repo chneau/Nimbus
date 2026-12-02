@@ -817,6 +817,10 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 s.apply_preset(preset);
                 changed = true;
             }
+            if focus_button(ui, "Apply preset").clicked() {
+                s.apply_preset(s.preset);
+                changed = true;
+            }
             let presents: Vec<(PresentPref, &str)> =
                 PresentPref::ALL.iter().map(|p| (*p, p.label())).collect();
             changed |= choice(ui, "Presentation", &mut s.present, &presents);
@@ -864,7 +868,9 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 &[
                     (0, "Off"),
                     (20, "Low"),
+                    (25, "25%"),
                     (35, "Medium"),
+                    (45, "45%"),
                     (60, "High"),
                     (90, "Max"),
                 ],
@@ -907,7 +913,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
             section_title(ui, "Advanced");
             ui.label(
                 RichText::new(
-                    "Risky options. Zero-copy (Linux) applies on the next stream; start-fullscreen on the next launch.",
+                    "Risky options. Zero-copy (Linux) applies immediately; start-fullscreen on the next launch.",
                 )
                 .color(TEXT_DIM),
             );
@@ -1036,7 +1042,7 @@ fn settings(app: &mut App, ui: &mut Ui) {
                         .color(ACCENT_BRIGHT),
                     );
                     ui.label(
-                        RichText::new("The running stream is never interrupted. Quit Nimbus and launch the new binary after installation.")
+                        RichText::new("Updates and streams are mutually exclusive. Finish or disconnect the stream before installing; starting a stream is disabled while installing. The old binary stays in place until installation succeeds.")
                             .color(TEXT_DIM),
                     );
                     ui.horizontal(|ui| {
@@ -1104,12 +1110,11 @@ fn settings(app: &mut App, ui: &mut Ui) {
     }
     if reset_settings {
         app.settings = crate::settings::Settings::default();
-        app.show_stats = app.settings.show_stats;
         app.request_focus_reset = true;
         changed = true;
+        region_changed = true;
     }
     if changed {
-        app.show_stats = app.settings.show_stats;
         app.save_settings();
     }
     if region_changed {
@@ -1236,7 +1241,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
-    if app.show_stats {
+    if app.settings.show_stats {
         stats_overlay(app, &ctx);
     }
 
@@ -1330,7 +1335,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             }
                             if big_button(
                                 ui,
-                                if app.show_stats {
+                                if app.settings.show_stats {
                                     "Hide statistics"
                                 } else {
                                     "Show statistics"
@@ -1445,7 +1450,7 @@ fn streaming(app: &mut App, ui: &mut Ui) {
             app.toggle_menu();
             let _ = app.main_tx.send(MainMsg::PressNexus);
         }
-        Some("stats") => app.show_stats = !app.show_stats,
+        Some("stats") => app.settings.show_stats = !app.settings.show_stats,
         Some("fullscreen") => {
             let _ = app.main_tx.send(MainMsg::ToggleFullscreen);
         }
