@@ -1,10 +1,9 @@
 #[cfg(not(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "windows", target_arch = "x86_64"),
 )))]
-compile_error!(
-    "Nimbus supports Apple Silicon Macs (aarch64-apple-darwin) and the Steam Deck (x86_64-unknown-linux-gnu) only."
-);
+compile_error!("Nimbus supports Apple Silicon Macs, x86_64 Linux/Steam Deck, and x86_64 Windows.");
 
 pub mod audio;
 pub mod video;

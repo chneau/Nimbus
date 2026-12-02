@@ -1,0 +1,22 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+      - run: choco install nasm -y
+      - run: echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - run: cargo build --release -p nimbus
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nimbus-windows-x86_64
+          path: target/release/nimbus.exe

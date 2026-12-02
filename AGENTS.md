@@ -149,7 +149,7 @@ mechanical review. Do not hand-format around either.
 | Crate | Owns | Must not depend on |
 |---|---|---|
 | `crates/xcloud` | Microsoft auth, GSSV REST, catalog, ICE/STUN/Teredo, `str0m` session, data-channel protocols, mock server | `egui`, `wgpu`, `winit`, `nimbus-media` |
-| `crates/media` | H.264 decode (VideoToolbox/VA-API/software), Opus decode, frame layouts | UI, app state, xCloud API |
+| `crates/media` | H.264 decode (VideoToolbox/VA-API/OpenH264/software), Opus decode, frame layouts | UI, app state, xCloud API |
 | `crates/nimbus` | winit shell, egui UI, wgpu renderer, gilrs, cpal, orchestration | protocol definitions that belong in `xcloud` |
 
 Threads: **main** (winit; keyboard/controller to the stream), **gamepads**
@@ -170,9 +170,10 @@ Non-negotiable invariants:
 - `Resolution` is a server capability selector (`android` / `windows` /
   `tizen`), not a local display preference. Do not change the high-bitrate
   profile's device name without a server-side reason.
-- Only Apple Silicon macOS and x86_64 Linux/Steam Deck are supported. The
-  compile-time gate in `crates/media/src/lib.rs` is intentional; adding a
-  platform is a product decision requiring explicit approval.
+- Only Apple Silicon macOS, x86_64 Linux/Steam Deck, and x86_64 Windows are
+  supported. The compile-time gate in `crates/media/src/lib.rs` is
+  intentional; adding another platform is a product decision requiring explicit
+  approval. Windows uses the bundled OpenH264 CPU decoder.
 - Account state is centralised in `Account`. Token caches, refreshes and the
   atomic `0600` token file are not bypassed by ad-hoc HTTP calls.
 - The UI is controller-first: every screen is reachable with D-pad/stick, A and
@@ -186,7 +187,8 @@ Non-negotiable invariants:
 - **REQUIRED**: keep `[profile.dev.package."*"] opt-level = 2`; dependencies
   stay optimized in dev because decode and network latency are observable.
 - **REQUIRED**: Linux builds use static FFmpeg via `FFMPEG_DIR`
-  (`mise run ffmpeg`). macOS never links FFmpeg.
+  (`mise run ffmpeg`). macOS never links FFmpeg. Windows builds OpenH264 from
+  source and needs the MSVC toolchain plus `nasm`.
 - `mise.toml` tasks are the public command surface. Add or rename a task only
   when the README and this file are updated with it. There is no `test` or
   `bench` task because there is no test suite.
@@ -227,6 +229,7 @@ There is no test suite. A change is proved by running the changed surface.
 | any Rust | `mise run lint`, then build the touched crate |
 | `xcloud` protocol/auth/API | `cargo build -p xcloud`, `RUST_LOG=xcloud=debug` against `mise run mock` |
 | `media` decoder | `cargo build -p nimbus-media`; measure with a throwaway `tmp/` harness |
+| Windows | `packaging/windows/build.ps1` on Windows (MSVC + nasm), or the Windows CI workflow |
 | app, UI, renderer, input | `cargo build -p nimbus`, then `mise run mock` and drive the actual screen |
 | packaging / Deck | `mise run bundle:macos`, `mise run deck:build` or `mise run release:deck` |
 | before push | `mise run lint` and the builds for every touched crate |

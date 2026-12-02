@@ -23,8 +23,10 @@ if [[ -z $(git branch -r --contains "$COMMIT") ]]; then
 fi
 
 DMG=$(packaging/macos/dmg.sh | tail -n1)
+SUMS=target/SHA256SUMS
+(cd "$(dirname "$DMG")" && shasum -a 256 "$(basename "$DMG")") > "$SUMS"
 
-gh release create "$TAG" "$DMG" \
+gh release create "$TAG" "$DMG" "$SUMS" \
   --target "$COMMIT" \
   --title "Nimbus $VERSION" \
   --generate-notes \

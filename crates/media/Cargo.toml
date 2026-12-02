@@ -1,6 +1,6 @@
 [package]
 name = "nimbus-media"
-description = "Low-latency H.264 / Opus decoding: VideoToolbox (Apple Silicon) and VA-API (Steam Deck)"
+description = "Low-latency H.264 / Opus decoding: VideoToolbox (Apple Silicon), VA-API (Steam Deck), OpenH264 (Windows)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,3 +21,6 @@ objc2-metal = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "static"] }
 libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+openh264 = "0.9"

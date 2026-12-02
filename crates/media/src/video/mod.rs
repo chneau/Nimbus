@@ -34,11 +34,15 @@ pub fn dmabuf_supported() -> bool {
 mod ffmpeg;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
+#[cfg(target_os = "windows")]
+mod win_openh264;
 
 #[cfg(target_os = "linux")]
 pub use ffmpeg::VideoDecoder;
 #[cfg(target_os = "macos")]
 pub use videotoolbox::{PixelBuffer, VideoDecoder};
+#[cfg(target_os = "windows")]
+pub use win_openh264::VideoDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelLayout {

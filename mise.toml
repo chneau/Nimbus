@@ -91,3 +91,11 @@ run = "packaging/linux/docker-run.sh packaging/linux/build.sh"
 description = "Build and publish the Steam Deck release to GitHub (optional tag)"
 depends = ["deck:image"]
 run = "packaging/linux/release.sh"
+
+[tasks."windows:build"]
+description = "Build the Windows release ZIP"
+run = "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1"
+
+[tasks."windows:release"]
+description = "Build and publish the Windows release to GitHub"
+run = "powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/release.ps1"

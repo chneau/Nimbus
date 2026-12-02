@@ -119,11 +119,10 @@ trap 'rm -rf "$TMP"' EXIT
 
 if [[ -n "$VERSION" ]]; then
     RELEASE_URL="https://api.github.com/repos/$REPO/releases/tags/$VERSION"
+    RELEASE_JSON=$(curl -fsSL "$RELEASE_URL") || die "could not read release metadata; check your network"
 else
-    RELEASE_URL="https://api.github.com/repos/$REPO/releases/latest"
+    RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=30" | python3 -c 'import json,sys; asset=sys.argv[1]; releases=json.load(sys.stdin); print(json.dumps(next(r for r in releases if any(a["name"]==asset for a in r["assets"]))))' "$ASSET") || die "could not find a release with $ASSET"
 fi
-
-RELEASE_JSON=$(curl -fsSL "$RELEASE_URL") || die "could not read release metadata; check your network"
 TAG=$(printf '%s' "$RELEASE_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])') || die "could not read release tag"
 TARBALL_URL=$(printf '%s' "$RELEASE_JSON" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(next(a["browser_download_url"] for a in r["assets"] if a["name"]==sys.argv[1]))' "$ASSET") || die "release $TAG has no $ASSET"
 SUMS_URL=$(printf '%s' "$RELEASE_JSON" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(next(a["browser_download_url"] for a in r["assets"] if a["name"]=="SHA256SUMS"))') || die "release $TAG has no SHA256SUMS"

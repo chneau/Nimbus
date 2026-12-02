@@ -1,19 +1,44 @@
 # Nimbus
 
 A native, low-latency **Xbox Remote Play** (stream from your own console) and
-**Xbox Cloud Gaming** (xCloud / Game Pass) client for **Apple Silicon Macs**
-and the **Steam Deck**, written in Rust. Those are the only supported targets
-(other platforms fail at compile time).
+**Xbox Cloud Gaming** (xCloud / Game Pass) client for **Apple Silicon Macs**,
+**Steam Deck / x86_64 Linux**, and **Windows x86_64**, written in Rust.
 
 Inspired by [Greenlight](https://github.com/unknownskl/greenlight), but instead
 of wrapping the web player in Electron, every stage of the pipeline is native
 and tuned for picture quality, frame rate and latency:
 
 ```
-UDP ─► str0m (WebRTC, sans-IO) ─► H.264 frames ─► VideoToolbox (Mac) / VA-API (Deck) ─► wgpu (YUV→RGB + optional FSR1 / CAS) ─► display
+UDP ─► str0m (WebRTC, sans-IO) ─► H.264 frames ─► VideoToolbox (Mac) / VA-API (Deck) / OpenH264 (Windows) ─► wgpu (YUV→RGB + optional FSR1 / CAS) ─► display
                      ▲                                                                                        
 controller events (gilrs, own thread) ─► input packets (sent immediately, no polling loop)
 ```
+
+## Install
+
+**macOS Apple Silicon**
+
+```sh
+curl -fsSL https://cdn.jsdelivr.net/gh/chneau/nimbus@main/scripts/install-macos.sh | bash
+```
+
+**Steam Deck / x86_64 Linux**
+
+```sh
+curl -fsSL https://cdn.jsdelivr.net/gh/chneau/nimbus@main/scripts/install-deck.sh | bash
+```
+
+Close Steam before installing on a Steam Deck.
+
+**Windows x86_64**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://cdn.jsdelivr.net/gh/chneau/nimbus@main/scripts/install-windows.ps1 | iex"
+```
+
+The macOS installer uses `/Applications` when writable, otherwise
+`~/Applications`. Windows installs under `%LOCALAPPDATA%\Nimbus` and creates a
+Start Menu shortcut.
 
 ## Why it's better than a browser-based client
 
@@ -22,7 +47,7 @@ controller events (gilrs, own thread) ─► input packets (sent immediately, no
 | Resolution / bitrate | 720p or 1080p (`windows` device profile) | **1080p high-bitrate profile by default** (`tizen` device profile, the trick Better xCloud uses) |
 | H.264 profile | Main preferred via `setCodecPreferences` | Main preferred too, plus an optional High-profile offer |
 | Jitter buffer | Chromium's adaptive playout delay buffer | **adaptive 40–150 ms reorder/playout buffer** (default 50 ms) paced from RTP timestamps; `NIMBUS_PLAYOUT_MS` tunes or disables it |
-| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**; DMA-BUF import into Vulkan when the driver exposes it, otherwise CPU transfer. One frame in → one frame out after playout ordering |
+| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**; DMA-BUF import into Vulkan when the driver exposes it, otherwise CPU transfer. Windows: bundled **OpenH264** CPU decode. One frame in → one frame out after playout ordering |
 | Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, paced playout deadlines, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
 | Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and every change/release is flushed immediately (+16 ms heartbeat); F1 reports app-event→packet latency plus coalesced/dropped counters |
 | Packet loss | frozen until a keyframe arrives | same freeze-until-keyframe behaviour (PLI + control message), but resumes after 700 ms if the encoder uses intra refresh instead |
@@ -93,9 +118,26 @@ self-contained.
 | `mise run release:macos` | build the DMG and publish GitHub release `v<version>` with generated notes (`--draft` / `--prerelease` pass through) |
 | `mise run deck:build` | Steam Deck (x86_64 Linux) release in Docker → `target/deck/` |
 | `mise run release:deck` | build and publish the Steam Deck tarball as a GitHub release (optional tag; defaults to the next `v<version>-deck[.N]`) |
-| `mise run ffmpeg` / `setup` | Steam Deck build only: static FFmpeg (H.264 + VA-API); a no-op on macOS |
+| `mise run ffmpeg` / `setup` | Linux build only: static FFmpeg (H.264 + VA-API); a no-op elsewhere |
+| `mise run windows:build` | native Windows release ZIP under `target/windows/` |
+| `mise run windows:release` | publish the Windows ZIP and checksum to GitHub |
 
 Plain `cargo …` commands work too inside a mise-activated shell.
+
+### Windows
+
+Windows uses the bundled OpenH264 decoder and needs the Rust MSVC toolchain
+plus `nasm` for the decoder build. Install `nasm` (for example
+`choco install nasm`) and make it available on `PATH`. In PowerShell:
+
+```powershell
+cargo build --release -p nimbus
+packaging/windows/build.ps1
+```
+
+`packaging/windows/build.ps1` writes `target/windows/nimbus-windows-x86_64.zip`
+and `SHA256SUMS`. Windows uses CPU decode; hardware VA-API/DMA-BUF and the
+SteamOS-specific Doctor actions do not apply.
 
 ### Steam Deck
 
@@ -104,17 +146,11 @@ This fork also ships **prebuilt Deck binaries**: grab
 [Releases](https://github.com/chneau/nimbus/releases), or build the same
 artifact with `mise run deck:build`.
 
-### One-line installer
+### Steam Deck installer details
 
-Close Steam first, then run:
-
-```sh
-curl -fsSL https://cdn.jsdelivr.net/gh/chneau/nimbus@main/scripts/install-deck.sh | bash
-```
-
-It installs `~/Applications/nimbus`, the icon and desktop entry, verifies the
-release checksum, and adds a Nimbus non-Steam shortcut to the active Steam
-user. If Steam is open, close it and rerun; or use
+The Deck installer installs `~/Applications/nimbus`, the icon and desktop
+entry, verifies the release checksum, and adds a Nimbus non-Steam shortcut to
+the active Steam user. If Steam is open, close it and rerun; or use
 `--stop-steam` to shut Steam down first. Other flags: `--version TAG`,
 `--no-shortcut`, `--prefix DIR`.
 
@@ -214,11 +250,11 @@ crates/xcloud   protocol library (no UI): auth, GSSV API, catalog, WebRTC sessio
                 (str0m driver on a dedicated mio thread), input/control/message
                 channel protocols, ICE/Teredo helpers, mock server example
 crates/media    H.264 decoding (VideoToolbox + zero-copy Metal on Mac, FFmpeg/VA-API
-                on the Deck) and pure-Rust Opus decoding
+                on the Deck, OpenH264 on Windows) and pure-Rust Opus decoding
 crates/nimbus   the app: winit window, gilrs controllers, cpal audio, wgpu renderer,
                 egui UI
-packaging/      macOS .app / DMG / release scripts, Linux/Steam Deck Docker build (Dockerfile,
-                build.sh, docker-run.sh)
+packaging/      macOS .app / DMG / release scripts, Linux/Steam Deck Docker build,
+                Windows ZIP/release scripts
 ```
 
 Threads: **main** (winit events; keyboard + controller state → network
@@ -259,6 +295,9 @@ scripts/        build-ffmpeg.sh (Deck build), install-deck.sh, mock-media.sh, mo
   options are grouped separately; zero-copy and start-fullscreen are next-stream
   / next-launch settings, while playout, presentation, forced FPS, upscaling
   and sharpening apply live.
+* Windows uses the bundled OpenH264 CPU decoder; there is no Media Foundation
+  or D3D11VA path yet. Self-update is supported only for the Linux/Steam Deck
+  build.
 * The Steam Deck still uses FFmpeg (H.264 + VA-API only). The DMA-BUF import
   path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF`; when it is present the
   decoder tries VA-API → DRM PRIME → Vulkan, and when it is absent or a map
