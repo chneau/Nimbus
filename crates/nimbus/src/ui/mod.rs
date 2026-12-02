@@ -164,6 +164,8 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
     let mut text_input_active = false;
     let mut present_pref = app.settings.present;
     let mut last_stall_paint = Instant::now();
+    let mut last_loop = Instant::now();
+    let mut last_slow_log = Instant::now();
     let mut stall_logged = false;
     let mut screenshot: Option<(std::path::PathBuf, Instant)> =
         std::env::var("NIMBUS_SCREENSHOT").ok().map(|v| {
@@ -175,6 +177,8 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
 
     'outer: loop {
         let now = Instant::now();
+        let loop_gap_ms = now.duration_since(last_loop).as_secs_f32() * 1000.0;
+        last_loop = now;
         let menu_open = app.stream.as_ref().is_some_and(|s| s.menu_open);
         let mut timeout = next_repaint
             .map(|t| t.saturating_duration_since(now))
@@ -248,7 +252,9 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
             }
         }
 
+        let update_start = Instant::now();
         app.update(&ctx);
+        let update_ms = update_start.elapsed().as_secs_f32() * 1000.0;
         if app.quit {
             break;
         }
@@ -360,9 +366,11 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         }
 
         let mut focus_moved = false;
+        let ui_start = Instant::now();
         let output = ctx.run_ui(raw, |ui| {
             focus_moved = views::draw(&mut app, ui);
         });
+        let ui_ms = ui_start.elapsed().as_secs_f32() * 1000.0;
         app.ui_scroll = egui::Vec2::ZERO;
 
         let wants_text = output.platform_output.ime.is_some();
@@ -387,7 +395,11 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
 
         let ppp = output.pixels_per_point;
         let draw_video = app.is_streaming();
-        if let Some(info) = renderer.render(draw_video, &ctx, output, ppp)
+        let render_start = Instant::now();
+        let render_info = renderer.render(draw_video, &ctx, output, ppp);
+        let render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+        let surface_wait_ms = render_info.as_ref().map_or(0.0, |i| i.surface_wait_ms);
+        if let Some(info) = render_info
             && let Some(pic) = pending_pic.take()
         {
             app.on_presented(
@@ -396,6 +408,32 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
                 info.submitted_at,
                 info.presented_at,
             );
+        }
+        if last_slow_log.elapsed() >= Duration::from_secs(1) {
+            if loop_gap_ms >= 100.0 && !menu_open && app.stream.is_some() {
+                tracing::warn!(
+                    stage = "ui_loop_gap",
+                    gap_ms = loop_gap_ms,
+                    timeout_ms = timeout.as_secs_f32() * 1000.0,
+                    woke,
+                    "ui frame slow"
+                );
+                last_slow_log = Instant::now();
+            } else if update_ms >= 50.0 {
+                tracing::warn!(stage = "app_update", ms = update_ms, "ui frame slow");
+                last_slow_log = Instant::now();
+            } else if ui_ms >= 50.0 {
+                tracing::warn!(stage = "ui_build", ms = ui_ms, "ui frame slow");
+                last_slow_log = Instant::now();
+            } else if render_ms >= 50.0 {
+                tracing::warn!(
+                    stage = "render",
+                    ms = render_ms,
+                    surface_wait_ms,
+                    "ui frame slow"
+                );
+                last_slow_log = Instant::now();
+            }
         }
         pending_pic = None;
     }
