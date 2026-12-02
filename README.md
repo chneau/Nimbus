@@ -45,7 +45,9 @@ depending on vsync phase. The stats overlay (F1) shows the live breakdown
 * **Cloud gaming**: Game Pass Ultimate (or the free-to-play offering) library
   with artwork, search, "jump back in" row, queue / wait-time display.
 * Fully **controller-driven UI**: D-pad / stick to move, A select, B back, LB/RB
-  to switch tabs, Y to refresh. Big targets, no combo boxes.
+  to switch tabs, Y to refresh. The right stick scrolls lists with a speed ramp;
+  focus navigation scrolls the focused item back into view. Big targets, no
+  combo boxes.
 * In-stream menu (**View + Menu**, or Esc): resume, **Xbox button** (the
   Steam Deck has no usable guide button), stats, fullscreen, request keyframe,
   disconnect.

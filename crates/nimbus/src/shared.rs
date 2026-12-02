@@ -11,6 +11,7 @@ pub enum UiMsg {
     Input(UiInput),
     Resize { width: u32, height: u32, scale: f32 },
     Nav(NavAction),
+    Scroll { dx: f32, dy: f32 },
     ToggleMenu,
     ToggleStats,
     Gamepads(Vec<(u8, String)>),

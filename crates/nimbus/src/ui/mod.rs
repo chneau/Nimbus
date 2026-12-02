@@ -91,6 +91,7 @@ fn apply_nav(app: &mut App, nav: NavAction, events: &mut Vec<Event>) {
     };
     if let Some(dir) = dir {
         app.pending_focus_moves.push(dir);
+        app.focus_follow_frames = 2;
         return;
     }
     match nav {
@@ -197,6 +198,10 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
                 }
                 UiMsg::Nav(n) => {
                     navs.push(n);
+                    woke = true;
+                }
+                UiMsg::Scroll { dx, dy } => {
+                    app.ui_scroll += egui::vec2(dx, dy);
                     woke = true;
                 }
                 UiMsg::ToggleMenu => {
@@ -317,6 +322,7 @@ pub fn run(init: UiInit) -> anyhow::Result<()> {
         let output = ctx.run_ui(raw, |ui| {
             focus_moved = views::draw(&mut app, ui);
         });
+        app.ui_scroll = egui::Vec2::ZERO;
 
         let wants_text = output.platform_output.ime.is_some();
         if wants_text != text_input_active {

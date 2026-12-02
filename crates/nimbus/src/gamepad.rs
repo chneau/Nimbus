@@ -13,6 +13,8 @@ const MAX_SLOTS: u8 = 4;
 const NAV_REPEAT_DELAY: Duration = Duration::from_millis(400);
 const NAV_REPEAT_RATE: Duration = Duration::from_millis(110);
 const STICK_NAV_THRESHOLD: f32 = 0.6;
+const SCROLL_SPEED: f32 = 1200.0;
+const SCROLL_TICK: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone)]
 pub enum PadEvent {
@@ -243,6 +245,8 @@ pub struct Gamepads {
     menu_combo_armed: bool,
     routed_to_game: bool,
     nexus_until: Option<Instant>,
+    scroll_active: bool,
+    scroll_at: Instant,
 }
 
 impl Gamepads {
@@ -255,6 +259,8 @@ impl Gamepads {
             menu_combo_armed: true,
             routed_to_game: false,
             nexus_until: None,
+            scroll_active: false,
+            scroll_at: Instant::now(),
         }
     }
 
@@ -491,19 +497,26 @@ impl Gamepads {
                 handle.gamepad(slot, Self::to_state(&self.merged(slot), deadzone));
             }
             self.nav_held = None;
+            self.scroll_active = false;
         } else {
             self.routed_to_game = false;
             for p in &mut self.pads {
                 p.dirty = false;
             }
             self.keyboard_dirty = false;
-            self.ui_navigation(ui);
+            self.ui_navigation(ui, !shared.is_streaming(), shared.deadzone());
         }
     }
 
-    fn ui_navigation(&mut self, ui: &crossbeam_channel::Sender<UiMsg>) {
+    fn ui_navigation(
+        &mut self,
+        ui: &crossbeam_channel::Sender<UiMsg>,
+        allow_scroll: bool,
+        deadzone: f32,
+    ) {
         let mut buttons = 0u16;
         let (mut lx, mut ly) = (0f32, 0f32);
+        let (mut rx, mut ry) = (0f32, 0f32);
         for p in &self.pads {
             buttons |= p.raw.buttons;
             if p.raw.lx.abs() > lx.abs() {
@@ -512,7 +525,36 @@ impl Gamepads {
             if p.raw.ly.abs() > ly.abs() {
                 ly = p.raw.ly;
             }
+            if p.raw.rx.abs() > rx.abs() {
+                rx = p.raw.rx;
+            }
+            if p.raw.ry.abs() > ry.abs() {
+                ry = p.raw.ry;
+            }
         }
+        let now = Instant::now();
+        let scroll_deadzone = deadzone.clamp(0.08, 0.5);
+        let scroll_speed = |v: f32| {
+            let amount = ((v.abs() - scroll_deadzone) / (1.0 - scroll_deadzone)).clamp(0.0, 1.0);
+            v.signum() * amount * amount * SCROLL_SPEED
+        };
+        let (vx, vy) = (scroll_speed(rx), scroll_speed(ry));
+        let scrolling = allow_scroll && (vx != 0.0 || vy != 0.0);
+        if scrolling {
+            let dt = if self.scroll_active {
+                now.saturating_duration_since(self.scroll_at)
+                    .as_secs_f32()
+                    .clamp(1.0 / 240.0, 1.0 / 20.0)
+            } else {
+                1.0 / 60.0
+            };
+            let _ = ui.send(UiMsg::Scroll {
+                dx: -vx * dt,
+                dy: vy * dt,
+            });
+        }
+        self.scroll_active = scrolling;
+        self.scroll_at = now;
         let action = if buttons & button::DPAD_UP != 0 || ly > STICK_NAV_THRESHOLD {
             Some(NavAction::Up)
         } else if buttons & button::DPAD_DOWN != 0 || ly < -STICK_NAV_THRESHOLD {
@@ -561,9 +603,13 @@ impl Gamepads {
         let nav = self.nav_held.map(|(_, since, last)| {
             (since + NAV_REPEAT_DELAY).max(last + NAV_REPEAT_RATE) + Duration::from_millis(1)
         });
-        match (nav, self.nexus_until) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let scroll = self.scroll_active.then(|| Instant::now() + SCROLL_TICK);
+        match (nav, self.nexus_until, scroll) {
+            (Some(a), Some(b), Some(c)) => Some(a.min(b).min(c)),
+            (Some(a), Some(b), None) => Some(a.min(b)),
+            (Some(a), None, Some(c)) => Some(a.min(c)),
+            (None, Some(b), Some(c)) => Some(b.min(c)),
+            (a, b, c) => a.or(b).or(c),
         }
     }
 }

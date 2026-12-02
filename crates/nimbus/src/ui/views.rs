@@ -15,6 +15,13 @@ use crate::shared::MainMsg;
 
 pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
     let focus_moved = !app.pending_focus_moves.is_empty();
+    if app.request_focus_reset {
+        app.focus_follow_frames = app.focus_follow_frames.max(2);
+    }
+    let follow_focus = app.focus_follow_frames > 0;
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::unique("nimbus_focus_follow"), follow_focus);
+    });
     if app.request_focus_reset && app.focus_reset_frames == 0 {
         ui.ctx().memory_mut(|m| {
             if let Some(id) = m.focused() {
@@ -50,15 +57,27 @@ pub fn draw(app: &mut App, ui: &mut Ui) -> bool {
     if !app.request_focus_reset {
         app.focus_reset_frames = 0;
     }
+    app.focus_follow_frames = app.focus_follow_frames.saturating_sub(1);
     focus_moved
 }
 
+fn focus_following(ui: &Ui) -> bool {
+    ui.ctx().data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("nimbus_focus_follow"))
+            .unwrap_or(false)
+    })
+}
+
 fn big_button(ui: &mut Ui, text: &str) -> egui::Response {
-    ui.add(
+    let resp = ui.add(
         egui::Button::new(RichText::new(text).size(20.0).strong())
             .min_size(vec2(260.0, 52.0))
             .corner_radius(10.0),
-    )
+    );
+    if resp.has_focus() && focus_following(ui) {
+        resp.scroll_to_me(None);
+    }
+    resp
 }
 
 fn login(app: &mut App, ui: &mut Ui) {
@@ -222,7 +241,7 @@ fn home(app: &mut App, ui: &mut Ui) {
         .frame(Frame::new().inner_margin(Margin::symmetric(24, 8)).fill(Color32::from_rgb(14, 16, 15)))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("LB / RB  switch tabs      A  select      B  back      Y  refresh      View + Menu  in-game menu")
+                RichText::new("LB / RB  switch tabs      A  select      B  back      Y  refresh      Right stick  scroll      View + Menu  in-game menu")
                     .size(14.0)
                     .color(TEXT_DIM),
             );
@@ -257,100 +276,110 @@ fn consoles(app: &mut App, ui: &mut Ui) {
         });
     });
     let mut start = None;
-    match &app.consoles {
-        Load::NotLoaded | Load::Loading => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Looking for your consoles…");
-            });
-        }
-        Load::Failed(e) => {
-            ui.colored_label(
-                Color32::from_rgb(255, 120, 120),
-                format!("Couldn't list consoles: {e}"),
-            );
-        }
-        Load::Loaded(list) if list.is_empty() => {
-            ui.label("No console found for this account.");
-            ui.label(
-                RichText::new(
-                    "On your Xbox: Settings › Devices & connections › Remote features › enable remote features.",
-                )
-                .color(TEXT_DIM),
-            );
-        }
-        Load::Loaded(list) => {
-            let focus_reset = app.request_focus_reset;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(18.0, 18.0);
-                for (i, c) in list.iter().enumerate() {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(340.0, 190.0), Sense::click());
-                    if i == 0 && focus_reset {
-                        resp.request_focus();
-                    }
-                    let focused = resp.has_focus() || resp.hovered();
-                    let p = ui.painter();
-                    p.rect_filled(rect, 14.0, if focused { BG_CARD_HOVER } else { BG_CARD });
-                    if resp.has_focus() {
-                        p.rect_stroke(
-                            rect,
-                            14.0,
-                            Stroke::new(3.0, ACCENT_BRIGHT),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    let x = rect.left() + 22.0;
-                    p.text(
-                        egui::pos2(x, rect.top() + 22.0),
-                        Align2::LEFT_TOP,
-                        &c.device_name,
-                        FontId::proportional(26.0),
-                        Color32::WHITE,
-                    );
-                    p.text(
-                        egui::pos2(x, rect.top() + 60.0),
-                        Align2::LEFT_TOP,
-                        c.pretty_type(),
-                        FontId::proportional(17.0),
-                        TEXT_DIM,
-                    );
-                    let (dot, state) = if c.is_on() {
-                        (ACCENT_BRIGHT, "On")
-                    } else if c.power_state.eq_ignore_ascii_case("ConnectedStandby") {
-                        (Color32::from_rgb(240, 190, 60), "Sleeping (will wake up)")
-                    } else {
-                        (Color32::from_rgb(140, 140, 140), c.power_state.as_str())
-                    };
-                    p.circle_filled(egui::pos2(x + 6.0, rect.top() + 100.0), 6.0, dot);
-                    p.text(
-                        egui::pos2(x + 20.0, rect.top() + 100.0),
-                        Align2::LEFT_CENTER,
-                        state,
-                        FontId::proportional(16.0),
-                        Color32::from_gray(210),
-                    );
-                    let btn = egui::Rect::from_min_size(
-                        egui::pos2(x, rect.bottom() - 56.0),
-                        vec2(rect.width() - 44.0, 38.0),
-                    );
-                    p.rect_filled(btn, 19.0, if focused { ACCENT_BRIGHT } else { ACCENT });
-                    p.text(
-                        btn.center(),
-                        Align2::CENTER_CENTER,
-                        "Play remotely",
-                        FontId::proportional(18.0),
-                        Color32::WHITE,
-                    );
-                    if resp.clicked() {
-                        start = Some(StreamTarget::Home {
-                            server_id: c.server_id.clone(),
-                            name: c.device_name.clone(),
-                        });
-                    }
+    let scroll = app.ui_scroll;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.scroll_with_delta(scroll);
+            match &app.consoles {
+                Load::NotLoaded | Load::Loading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking for your consoles…");
+                    });
                 }
-            });
-        }
-    }
+                Load::Failed(e) => {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 120, 120),
+                        format!("Couldn't list consoles: {e}"),
+                    );
+                }
+                Load::Loaded(list) if list.is_empty() => {
+                    ui.label("No console found for this account.");
+                    ui.label(
+                        RichText::new(
+                            "On your Xbox: Settings › Devices & connections › Remote features › enable remote features.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
+                Load::Loaded(list) => {
+                    let focus_reset = app.request_focus_reset;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(18.0, 18.0);
+                        for (i, c) in list.iter().enumerate() {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(340.0, 190.0), Sense::click());
+                            if i == 0 && focus_reset {
+                                resp.request_focus();
+                            }
+                            if resp.has_focus() && focus_following(ui) {
+                                resp.scroll_to_me(None);
+                            }
+                            let focused = resp.has_focus() || resp.hovered();
+                            let p = ui.painter();
+                            p.rect_filled(rect, 14.0, if focused { BG_CARD_HOVER } else { BG_CARD });
+                            if resp.has_focus() {
+                                p.rect_stroke(
+                                    rect,
+                                    14.0,
+                                    Stroke::new(3.0, ACCENT_BRIGHT),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let x = rect.left() + 22.0;
+                            p.text(
+                                egui::pos2(x, rect.top() + 22.0),
+                                Align2::LEFT_TOP,
+                                &c.device_name,
+                                FontId::proportional(26.0),
+                                Color32::WHITE,
+                            );
+                            p.text(
+                                egui::pos2(x, rect.top() + 60.0),
+                                Align2::LEFT_TOP,
+                                c.pretty_type(),
+                                FontId::proportional(17.0),
+                                TEXT_DIM,
+                            );
+                            let (dot, state) = if c.is_on() {
+                                (ACCENT_BRIGHT, "On")
+                            } else if c.power_state.eq_ignore_ascii_case("ConnectedStandby") {
+                                (Color32::from_rgb(240, 190, 60), "Sleeping (will wake up)")
+                            } else {
+                                (Color32::from_rgb(140, 140, 140), c.power_state.as_str())
+                            };
+                            p.circle_filled(egui::pos2(x + 6.0, rect.top() + 100.0), 6.0, dot);
+                            p.text(
+                                egui::pos2(x + 20.0, rect.top() + 100.0),
+                                Align2::LEFT_CENTER,
+                                state,
+                                FontId::proportional(16.0),
+                                Color32::from_gray(210),
+                            );
+                            let btn = egui::Rect::from_min_size(
+                                egui::pos2(x, rect.bottom() - 56.0),
+                                vec2(rect.width() - 44.0, 38.0),
+                            );
+                            p.rect_filled(btn, 19.0, if focused { ACCENT_BRIGHT } else { ACCENT });
+                            p.text(
+                                btn.center(),
+                                Align2::CENTER_CENTER,
+                                "Play remotely",
+                                FontId::proportional(18.0),
+                                Color32::WHITE,
+                            );
+                            if resp.clicked() {
+                                start = Some(StreamTarget::Home {
+                                    server_id: c.server_id.clone(),
+                                    name: c.device_name.clone(),
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+        });
     if let Some(t) = start {
         app.start_stream(t);
     }
@@ -367,8 +396,8 @@ fn game_tile(
     if focus {
         resp.request_focus();
     }
-    if resp.gained_focus() {
-        resp.scroll_to_me(Some(Align::Center));
+    if resp.has_focus() && focus_following(ui) {
+        resp.scroll_to_me(None);
     }
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -506,9 +535,11 @@ fn cloud(app: &mut App, ui: &mut Ui) {
 
     let mut start = None;
     let mut first = app.request_focus_reset;
+    let scroll = app.ui_scroll;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.scroll_with_delta(scroll);
             if !recent.is_empty() {
                 ui.label(RichText::new("Jump back in").size(19.0).strong());
                 ui.add_space(4.0);
@@ -584,6 +615,9 @@ fn choice_focus<T: PartialEq + Copy>(
             if focus_selected && *value == *v {
                 r.request_focus();
             }
+            if r.has_focus() && focus_following(ui) {
+                r.scroll_to_me(None);
+            }
             if r.clicked() && *value != *v {
                 *value = *v;
                 changed = true;
@@ -598,9 +632,11 @@ fn settings(app: &mut App, ui: &mut Ui) {
     let mut region_changed = false;
     let mut sign_out = false;
     let focus_reset = app.request_focus_reset;
+    let scroll = app.ui_scroll;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.scroll_with_delta(scroll);
             let s = &mut app.settings;
             section_title(ui, "Stream quality");
             let res: Vec<(Resolution, &str)> =
@@ -720,11 +756,14 @@ fn settings(app: &mut App, ui: &mut Ui) {
             section_title(ui, "Account");
             if app.mock.is_some() {
                 ui.label("Mock mode (no account).");
-            } else if ui
-                .add(egui::Button::new("Sign out").min_size(vec2(160.0, 38.0)))
-                .clicked()
-            {
-                sign_out = true;
+            } else {
+                let r = ui.add(egui::Button::new("Sign out").min_size(vec2(160.0, 38.0)));
+                if r.has_focus() && focus_following(ui) {
+                    r.scroll_to_me(None);
+                }
+                if r.clicked() {
+                    sign_out = true;
+                }
             }
             ui.add_space(14.0);
             ui.label(

@@ -177,6 +177,8 @@ pub struct App {
     pub request_focus_reset: bool,
     pub focus_reset_frames: u32,
     pub pending_focus_moves: Vec<egui::FocusDirection>,
+    pub focus_follow_frames: u8,
+    pub ui_scroll: egui::Vec2,
 }
 
 impl App {
@@ -243,6 +245,8 @@ impl App {
             request_focus_reset: true,
             focus_reset_frames: 0,
             pending_focus_moves: Vec::new(),
+            focus_follow_frames: 0,
+            ui_scroll: egui::Vec2::ZERO,
         };
         app.tab = match std::env::var("NIMBUS_TAB").as_deref() {
             Ok("cloud") => Tab::Cloud,
