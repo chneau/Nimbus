@@ -17,7 +17,13 @@ const SCROLL_SPEED: f32 = 1200.0;
 const SCROLL_TICK: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone)]
-pub enum PadEvent {
+pub struct PadEvent {
+    pub at: Instant,
+    pub kind: PadEventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum PadEventKind {
     Connected {
         id: usize,
         name: String,
@@ -113,6 +119,12 @@ fn button_bit(b: Button) -> u16 {
     }
 }
 
+fn send_pad(proxy: &EventLoopProxy<AppEvent>, at: Instant, kind: PadEventKind) -> bool {
+    proxy
+        .send_event(AppEvent::Pad(PadEvent { at, kind }))
+        .is_ok()
+}
+
 fn reader(proxy: EventLoopProxy<AppEvent>) {
     let mut gilrs = match GilrsBuilder::new().with_default_filters(false).build() {
         Ok(g) => g,
@@ -123,12 +135,11 @@ fn reader(proxy: EventLoopProxy<AppEvent>) {
     };
     let ignore = IgnoreList::from_env();
     let mut ignored: HashSet<usize> = HashSet::new();
-    let send = |ev: PadEvent| proxy.send_event(AppEvent::Pad(ev)).is_ok();
 
     let initial: Vec<GamepadId> = gilrs.gamepads().map(|(id, _)| id).collect();
     for id in initial {
-        if let Some(ev) = connect(&gilrs, id, &ignore, &mut ignored)
-            && !send(ev)
+        if let Some(kind) = connect(&gilrs, id, &ignore, &mut ignored)
+            && !send_pad(&proxy, Instant::now(), kind)
         {
             return;
         }
@@ -138,54 +149,51 @@ fn reader(proxy: EventLoopProxy<AppEvent>) {
         let Some(ev) = gilrs.next_event_blocking(None) else {
             continue;
         };
+        let at = Instant::now();
         let id: usize = ev.id.into();
-        let axis = |axis, value| PadEvent::Axis { id, axis, value };
-        let btn = |bit, down| PadEvent::Button { id, bit, down };
-        let out: Vec<PadEvent> = match ev.event {
-            EventType::Connected => connect(&gilrs, ev.id, &ignore, &mut ignored)
-                .into_iter()
-                .collect(),
+        let axis = |axis, value| PadEventKind::Axis { id, axis, value };
+        let btn = |bit, down| PadEventKind::Button { id, bit, down };
+        let send = |kind| send_pad(&proxy, at, kind);
+        let changed = match ev.event {
+            EventType::Connected => match connect(&gilrs, ev.id, &ignore, &mut ignored) {
+                Some(kind) => send(kind),
+                None => true,
+            },
             EventType::Disconnected => {
                 if ignored.remove(&id) {
-                    continue;
+                    true
+                } else {
+                    send(PadEventKind::Disconnected { id })
                 }
-                vec![PadEvent::Disconnected { id }]
             }
-            _ if ignored.contains(&id) => continue,
+            _ if ignored.contains(&id) => true,
             EventType::ButtonPressed(b, _) | EventType::ButtonReleased(b, _) => {
                 let bit = button_bit(b);
-                if bit == 0 {
-                    continue;
-                }
-                vec![btn(bit, matches!(ev.event, EventType::ButtonPressed(..)))]
+                bit == 0 || send(btn(bit, matches!(ev.event, EventType::ButtonPressed(..))))
             }
             EventType::ButtonChanged(Button::LeftTrigger2, v, _) => {
-                vec![axis(PadAxis::LeftTrigger, v)]
+                send(axis(PadAxis::LeftTrigger, v))
             }
             EventType::ButtonChanged(Button::RightTrigger2, v, _) => {
-                vec![axis(PadAxis::RightTrigger, v)]
+                send(axis(PadAxis::RightTrigger, v))
             }
             EventType::AxisChanged(a, v, _) => match a {
-                Axis::LeftStickX => vec![axis(PadAxis::LeftX, v)],
-                Axis::LeftStickY => vec![axis(PadAxis::LeftY, v)],
-                Axis::RightStickX => vec![axis(PadAxis::RightX, v)],
-                Axis::RightStickY => vec![axis(PadAxis::RightY, v)],
-                Axis::DPadX => vec![
-                    btn(button::DPAD_LEFT, v < -0.5),
-                    btn(button::DPAD_RIGHT, v > 0.5),
-                ],
-                Axis::DPadY => vec![
-                    btn(button::DPAD_UP, v > 0.5),
-                    btn(button::DPAD_DOWN, v < -0.5),
-                ],
-                _ => continue,
+                Axis::LeftStickX => send(axis(PadAxis::LeftX, v)),
+                Axis::LeftStickY => send(axis(PadAxis::LeftY, v)),
+                Axis::RightStickX => send(axis(PadAxis::RightX, v)),
+                Axis::RightStickY => send(axis(PadAxis::RightY, v)),
+                Axis::DPadX => {
+                    send(btn(button::DPAD_LEFT, v < -0.5)) && send(btn(button::DPAD_RIGHT, v > 0.5))
+                }
+                Axis::DPadY => {
+                    send(btn(button::DPAD_UP, v > 0.5)) && send(btn(button::DPAD_DOWN, v < -0.5))
+                }
+                _ => true,
             },
-            _ => continue,
+            _ => true,
         };
-        for ev in out {
-            if !send(ev) {
-                return;
-            }
+        if !changed {
+            return;
         }
     }
 }
@@ -195,7 +203,7 @@ fn connect(
     id: GamepadId,
     ignore: &IgnoreList,
     ignored: &mut HashSet<usize>,
-) -> Option<PadEvent> {
+) -> Option<PadEventKind> {
     let pad = gilrs.gamepad(id);
     let (vid, pid) = (pad.vendor_id().unwrap_or(0), pad.product_id().unwrap_or(0));
     if ignore.ignores(vid, pid) {
@@ -212,13 +220,13 @@ fn connect(
         mapping = ?pad.mapping_source(),
         "controller {vid:04x}:{pid:04x}"
     );
-    Some(PadEvent::Connected {
+    Some(PadEventKind::Connected {
         id: id.into(),
         name: pad.name().to_owned(),
     })
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq)]
 struct RawState {
     buttons: u16,
     lx: f32,
@@ -234,6 +242,7 @@ struct Pad {
     slot: u8,
     raw: RawState,
     dirty: bool,
+    at: Option<Instant>,
     name: String,
 }
 
@@ -241,6 +250,7 @@ pub struct Gamepads {
     pads: Vec<Pad>,
     keyboard: RawState,
     keyboard_dirty: bool,
+    keyboard_at: Option<Instant>,
     nav_held: Option<(NavAction, Instant, Instant)>,
     menu_combo_armed: bool,
     routed_to_game: bool,
@@ -255,6 +265,7 @@ impl Gamepads {
             pads: Vec::new(),
             keyboard: RawState::default(),
             keyboard_dirty: false,
+            keyboard_at: None,
             nav_held: None,
             menu_combo_armed: true,
             routed_to_game: false,
@@ -279,8 +290,9 @@ impl Gamepads {
     }
 
     pub fn handle_event(&mut self, ev: PadEvent, shared: &Shared) -> bool {
-        match ev {
-            PadEvent::Connected { id, name } => {
+        let at = ev.at;
+        match ev.kind {
+            PadEventKind::Connected { id, name } => {
                 if self.pads.iter().any(|p| p.id == id) {
                     return false;
                 }
@@ -293,6 +305,7 @@ impl Gamepads {
                     slot,
                     raw: RawState::default(),
                     dirty: true,
+                    at: Some(at),
                     name,
                 });
                 if let Some(h) = shared.stream.lock().clone() {
@@ -300,7 +313,7 @@ impl Gamepads {
                 }
                 return true;
             }
-            PadEvent::Disconnected { id } => {
+            PadEventKind::Disconnected { id } => {
                 if let Some(i) = self.pads.iter().position(|p| p.id == id) {
                     let p = self.pads.remove(i);
                     tracing::info!(name = %p.name, "controller disconnected");
@@ -313,7 +326,7 @@ impl Gamepads {
                     return true;
                 }
             }
-            PadEvent::Button { id, bit, down } => {
+            PadEventKind::Button { id, bit, down } => {
                 if let Some(p) = self.pads.iter_mut().find(|p| p.id == id) {
                     let before = p.raw.buttons;
                     if down {
@@ -321,10 +334,13 @@ impl Gamepads {
                     } else {
                         p.raw.buttons &= !bit;
                     }
-                    p.dirty |= p.raw.buttons != before;
+                    if p.raw.buttons != before {
+                        p.at = Some(p.at.map_or(at, |t| t.min(at)));
+                        p.dirty = true;
+                    }
                 }
             }
-            PadEvent::Axis { id, axis, value } => {
+            PadEventKind::Axis { id, axis, value } => {
                 if let Some(p) = self.pads.iter_mut().find(|p| p.id == id) {
                     let v = match axis {
                         PadAxis::LeftX => &mut p.raw.lx,
@@ -334,16 +350,20 @@ impl Gamepads {
                         PadAxis::LeftTrigger => &mut p.raw.lt,
                         PadAxis::RightTrigger => &mut p.raw.rt,
                     };
-                    *v = value;
-                    p.dirty = true;
+                    if *v != value {
+                        *v = value;
+                        p.at = Some(p.at.map_or(at, |t| t.min(at)));
+                        p.dirty = true;
+                    }
                 }
             }
         }
         false
     }
 
-    pub fn handle_key(&mut self, key: KeyCode, down: bool) -> bool {
+    pub fn handle_key(&mut self, key: KeyCode, down: bool, at: Instant) -> bool {
         use KeyCode as K;
+        let before = self.keyboard;
         let amount = |v: f32| if down { v } else { 0.0 };
         let k = &mut self.keyboard;
         let bit = match key {
@@ -393,17 +413,23 @@ impl Gamepads {
         } else {
             k.buttons &= !bit;
         }
-        self.keyboard_dirty = true;
+        if self.keyboard != before {
+            self.keyboard_at = Some(self.keyboard_at.map_or(at, |t| t.min(at)));
+            self.keyboard_dirty = true;
+        }
         true
     }
 
     pub fn pulse_nexus(&mut self) {
-        self.nexus_until = Some(Instant::now() + Duration::from_millis(150));
+        let now = Instant::now();
+        self.nexus_until = Some(now + Duration::from_millis(150));
+        self.keyboard_at = Some(self.keyboard_at.map_or(now, |t| t.min(now)));
         self.keyboard_dirty = true;
     }
 
     pub fn release_keyboard(&mut self) {
         self.keyboard = RawState::default();
+        self.keyboard_at = Some(Instant::now());
         self.keyboard_dirty = true;
     }
 
@@ -462,8 +488,10 @@ impl Gamepads {
             }
             for p in &mut self.pads {
                 p.dirty = false;
+                p.at = None;
             }
             self.keyboard_dirty = false;
+            self.keyboard_at = None;
             return;
         }
         if !combo {
@@ -474,27 +502,51 @@ impl Gamepads {
             && Instant::now() >= t
         {
             self.nexus_until = None;
+            self.keyboard_at = Some(Instant::now());
             self.keyboard_dirty = true;
         }
         if let Some(handle) = shared.game_input() {
+            let now = Instant::now();
             if !self.routed_to_game {
                 self.routed_to_game = true;
                 for p in &mut self.pads {
                     p.dirty = true;
+                    p.at = Some(now);
                 }
+                self.keyboard_at = Some(now);
                 self.keyboard_dirty = true;
             }
             let deadzone = shared.deadzone();
-            let mut slots: Vec<u8> = self
-                .pads
-                .iter_mut()
-                .filter_map(|p| std::mem::take(&mut p.dirty).then_some(p.slot))
-                .collect();
-            if std::mem::take(&mut self.keyboard_dirty) && !slots.contains(&0) {
-                slots.push(0);
+            let mut slots = [0u8; MAX_SLOTS as usize];
+            let mut ats = [None; MAX_SLOTS as usize];
+            let mut count = 0;
+            for p in &mut self.pads {
+                if p.dirty && count < slots.len() {
+                    slots[count] = p.slot;
+                    ats[count] = p.at.take();
+                    count += 1;
+                }
             }
-            for slot in slots {
-                handle.gamepad(slot, Self::to_state(&self.merged(slot), deadzone));
+            let keyboard_at = std::mem::take(&mut self.keyboard_at);
+            if std::mem::take(&mut self.keyboard_dirty) {
+                if let Some(i) = slots[..count].iter().position(|s| *s == 0) {
+                    ats[i] = match (ats[i], keyboard_at) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                } else if count < slots.len() {
+                    slots[count] = 0;
+                    ats[count] = keyboard_at;
+                    count += 1;
+                }
+            }
+            for i in 0..count {
+                let slot = slots[i];
+                handle.gamepad_at(
+                    slot,
+                    Self::to_state(&self.merged(slot), deadzone),
+                    ats[i].unwrap_or(now),
+                );
             }
             self.nav_held = None;
             self.scroll_active = false;
@@ -502,8 +554,10 @@ impl Gamepads {
             self.routed_to_game = false;
             for p in &mut self.pads {
                 p.dirty = false;
+                p.at = None;
             }
             self.keyboard_dirty = false;
+            self.keyboard_at = None;
             self.ui_navigation(ui, !shared.is_streaming(), shared.deadzone());
         }
     }
@@ -611,5 +665,30 @@ impl Gamepads {
             (None, Some(b), Some(c)) => Some(b.min(c)),
             (a, b, c) => a.or(b).or(c),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_steam_input_device_lists() {
+        assert_eq!(
+            parse_device_list("045e/028e, 0x1234/0X5678"),
+            vec![(0x045e, 0x028e), (0x1234, 0x5678)]
+        );
+        assert_eq!(parse_device_list("bad,045e"), Vec::new());
+    }
+
+    #[test]
+    fn ignore_list_prefers_only_filter() {
+        let ignore = IgnoreList {
+            ignore: vec![(0x045e, 0x028e)],
+            only: vec![(0x054c, 0x09cc)],
+        };
+        assert!(ignore.ignores(0x045e, 0x028e));
+        assert!(ignore.ignores(0x1234, 0x5678));
+        assert!(!ignore.ignores(0x054c, 0x09cc));
     }
 }

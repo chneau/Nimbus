@@ -9,8 +9,10 @@ use nimbus_media::video::{FrameSignature, VideoDecoder, VideoFrame};
 use parking_lot::Mutex;
 use xcloud::stream::{Command, EncodedAudioPacket, EncodedVideoFrame};
 
-use crate::audio_out::{self, AudioOut};
+use crate::audio_out::{self, AudioOut, AudioStats};
 use crate::shared::Shared;
+
+pub use crate::audio_out::AudioStatsSnapshot;
 
 const KEYFRAME_WAIT: Duration = Duration::from_millis(700);
 const KEYFRAME_RETRY: Duration = Duration::from_millis(250);
@@ -353,17 +355,25 @@ fn video_thread(
 
 pub struct AudioPipeline {
     thread: Option<JoinHandle<()>>,
+    stats: Arc<AudioStats>,
 }
 
 impl AudioPipeline {
     pub fn spawn(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32) -> Self {
+        let stats = Arc::new(AudioStats::default());
+        let thread_stats = stats.clone();
         let thread = std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || audio_thread(rx, buffer_ms))
+            .spawn(move || audio_thread(rx, buffer_ms, thread_stats))
             .expect("spawn audio thread");
         Self {
             thread: Some(thread),
+            stats,
         }
+    }
+
+    pub fn stats(&self) -> AudioStatsSnapshot {
+        self.stats.snapshot()
     }
 
     pub fn join(mut self) {
@@ -373,7 +383,7 @@ impl AudioPipeline {
     }
 }
 
-fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32) {
+fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32, stats: Arc<AudioStats>) {
     debug_assert_eq!(CHANNELS, 2);
     let mut dec = match OpusDecoder::new() {
         Ok(d) => d,
@@ -384,6 +394,7 @@ fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32) {
         }
     };
     let muted = audio_out::muted();
+    stats.muted(muted);
     if muted {
         tracing::info!("audio muted (automated run or NIMBUS_MUTE)");
     }
@@ -393,20 +404,24 @@ fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32) {
     while let Ok(p) = rx.recv() {
         pcm.clear();
         if let Err(e) = dec.decode(&p.data, &mut pcm) {
+            stats.decode_error();
             tracing::debug!("opus: {e}");
             continue;
         }
+        stats.decoded();
         if muted {
             continue;
         }
         if out.as_ref().is_some_and(AudioOut::failed) {
+            stats.closed();
             out = None;
             retry_at = Instant::now() + Duration::from_millis(500);
         }
         if out.is_none() && Instant::now() >= retry_at {
-            match AudioOut::open(SAMPLE_RATE, buffer_ms) {
+            match AudioOut::open(SAMPLE_RATE, buffer_ms, stats.clone()) {
                 Ok(o) => out = Some(o),
                 Err(e) => {
+                    stats.open_failed();
                     tracing::error!("cannot open audio output: {e:#}");
                     retry_at = Instant::now() + Duration::from_secs(2);
                 }
@@ -416,6 +431,7 @@ fn audio_thread(rx: Receiver<EncodedAudioPacket>, buffer_ms: u32) {
             o.push(&pcm);
         }
     }
+    stats.closed();
     tracing::debug!("audio thread exiting");
 }
 

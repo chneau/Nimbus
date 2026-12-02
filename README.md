@@ -24,7 +24,7 @@ controller events (gilrs, own thread) ─► input packets (sent immediately, no
 | Jitter buffer | Chromium's adaptive playout delay buffer | **adaptive 40–150 ms reorder/playout buffer** (default 50 ms) paced from RTP timestamps; `NIMBUS_PLAYOUT_MS` tunes or disables it |
 | Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**; DMA-BUF import into Vulkan when the driver exposes it, otherwise CPU transfer. One frame in → one frame out after playout ordering |
 | Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, paced playout deadlines, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
-| Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and each change is written to the data channel immediately (+16 ms heartbeat), so ~8 ms less input delay on average |
+| Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and every change/release is flushed immediately (+16 ms heartbeat); F1 reports app-event→packet latency plus coalesced/dropped counters |
 | Packet loss | frozen until a keyframe arrives | same freeze-until-keyframe behaviour (PLI + control message), but resumes after 700 ms if the encoder uses intra refresh instead |
 | Image | bilinear scaling | optional contrast-adaptive sharpening (CAS-style) on luma |
 | Remote play connectivity | host candidates + Teredo | host + Teredo + console direct IPs + **STUN server-reflexive** candidates |
@@ -169,11 +169,15 @@ Debug environment variables:
 | Start fullscreen | launch the window fullscreen |
 | Zero-copy DMA-BUF | next-stream toggle for VA-API → Vulkan import; CPU transfer otherwise |
 | Reset settings | restore defaults (does not sign out) |
-| Stick deadzone, audio buffer | deadzone applies live; audio buffer applies next stream |
+| Stick deadzone | applies live |
+| Audio buffer | 20/40/60/100 ms jitter target, applies next stream; output callback requests 5 ms, 48 kHz Opus with resampling when the device differs |
 
 The stats overlay distinguishes presented, stream and detected source fps,
 and shows the duplicate distance distribution/threshold. It also reports
-queue, decode, render (with surface wait) and present wait. It shows
+queue, decode, render (with surface wait) and present wait, plus
+controller app-event→packet latency (last/avg/max, samples, coalesced,
+dropped) and audio target/device/queue latency with underrun/overrun/xrun
+counters. It shows
 `display <hz> Hz` for the current renderer target. Nimbus does not try to force a compositor mode: on a Steam Deck use
 Game Display settings to keep the panel at 60 Hz for a 30 fps source, and a
 Vulkan frame-generation layer such as LSFG-VK sees the 30 unique presents and

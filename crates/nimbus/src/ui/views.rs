@@ -1209,6 +1209,49 @@ fn stats_overlay(app: &App, ctx: &egui::Context) {
         ),
         format!("buffer  {:.0} ms", n.buffer_ms),
         format!(
+            "input   {:.2}/{:.2}/{:.2} ms last/avg/max · n={}",
+            n.input_latency_ms, n.input_latency_avg_ms, n.input_latency_max_ms, n.input_samples
+        ),
+        format!(
+            "        {} coalesced · {} dropped",
+            n.input_coalesced, n.input_dropped
+        ),
+        if s.audio_stats.opened {
+            format!(
+                "audio   {}→{} Hz{} · {:.0}+{:.1} ms · q {:.1}",
+                s.audio_stats.input_rate,
+                s.audio_stats.output_rate,
+                if s.audio_stats.resampled {
+                    " resampled"
+                } else {
+                    ""
+                },
+                s.audio_stats.target_ms as f32,
+                s.audio_stats.device_latency_ms,
+                s.audio_stats.queue_ms
+            )
+        } else if s.audio_stats.muted {
+            "audio   muted".to_owned()
+        } else {
+            format!(
+                "audio   off · open failures {} · under {} over {}",
+                s.audio_stats.open_failures, s.audio_stats.underruns, s.audio_stats.overruns
+            )
+        },
+        if s.audio_stats.opened {
+            format!(
+                "        {} under · {} over · {} xrun · {} pkts · {} err · {} dev",
+                s.audio_stats.underruns,
+                s.audio_stats.overruns,
+                s.audio_stats.xruns,
+                s.audio_stats.decoded_packets,
+                s.audio_stats.decode_errors,
+                s.audio_stats.device_changes
+            )
+        } else {
+            String::new()
+        },
+        format!(
             "frames  {} decoded · {} skipped · {} hidden · {} dedup · {} fps-cap",
             d.decoded_frames,
             d.skipped_frames,

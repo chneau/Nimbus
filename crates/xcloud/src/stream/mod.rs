@@ -38,6 +38,12 @@ pub struct NetworkStats {
     pub plis_total: u64,
     pub jitter_ms: f32,
     pub buffer_ms: f32,
+    pub input_latency_ms: f32,
+    pub input_latency_avg_ms: f32,
+    pub input_latency_max_ms: f32,
+    pub input_samples: u64,
+    pub input_coalesced: u64,
+    pub input_dropped: u64,
     pub candidate: Option<String>,
 }
 
@@ -55,12 +61,20 @@ pub enum StreamEvent {
 #[derive(Debug, Clone)]
 pub enum Command {
     Gamepad(u8, GamepadState),
+    GamepadAt {
+        index: u8,
+        state: GamepadState,
+        at: Instant,
+    },
     GamepadConnected(u8, bool),
     FrameMetadata(FrameMetadata),
     Keys(Vec<KeyEvent>),
     RequestKeyframe,
     SetPlayout(u32),
-    DialogResult { transaction_id: String, result: u32 },
+    DialogResult {
+        transaction_id: String,
+        result: u32,
+    },
     Shutdown,
 }
 
@@ -87,6 +101,10 @@ impl StreamHandle {
 
     pub fn gamepad(&self, index: u8, state: GamepadState) {
         self.send(Command::Gamepad(index, state));
+    }
+
+    pub fn gamepad_at(&self, index: u8, state: GamepadState, at: Instant) {
+        self.send(Command::GamepadAt { index, state, at });
     }
 
     pub fn epoch(&self) -> Instant {

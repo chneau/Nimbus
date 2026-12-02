@@ -60,20 +60,7 @@ pub struct KeyEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Vibration {
-    pub gamepad_index: u8,
-    pub left_motor: u8,
-    pub right_motor: u8,
-    pub left_trigger: u8,
-    pub right_trigger: u8,
-    pub duration_ms: u16,
-    pub delay_ms: u16,
-    pub repeat: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerInput {
-    Vibration(Vibration),
     VideoSize { width: u32, height: u32 },
 }
 
@@ -84,19 +71,6 @@ pub fn parse_server_packet(data: &[u8], version: u8) -> Option<ServerInput> {
     } else {
         (*data.first()? as u16, 1)
     };
-    if kind & report::VIBRATION != 0 {
-        let d = data.get(o..o + 11)?;
-        return Some(ServerInput::Vibration(Vibration {
-            gamepad_index: d[1],
-            left_motor: d[2],
-            right_motor: d[3],
-            left_trigger: d[4],
-            right_trigger: d[5],
-            duration_ms: u16::from_le_bytes([d[6], d[7]]),
-            delay_ms: u16::from_le_bytes([d[8], d[9]]),
-            repeat: d[10],
-        }));
-    }
     if kind & report::SERVER_METADATA != 0 {
         let d = data.get(o..o + 8)?;
         let height = u32::from_le_bytes(d[0..4].try_into().ok()?);

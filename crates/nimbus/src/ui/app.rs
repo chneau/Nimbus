@@ -14,7 +14,9 @@ use xcloud::stream::{
     Command, NetworkStats, SessionProgress, StreamConfig, StreamEvent, StreamSession, StreamSinks,
 };
 
-use crate::pipeline::{AudioPipeline, DecodeStats, DecodedPicture, VideoPipeline};
+use crate::pipeline::{
+    AudioPipeline, AudioStatsSnapshot, DecodeStats, DecodedPicture, VideoPipeline,
+};
 use crate::settings::{Paths, Settings};
 use crate::shared::{MainMsg, MainTx, NavAction, Shared};
 use crate::ui::images::Images;
@@ -130,6 +132,7 @@ pub struct ActiveStream {
     events: Receiver<StreamEvent>,
     pub net: NetworkStats,
     pub decode: DecodeStats,
+    pub audio_stats: AudioStatsSnapshot,
     pub ready: bool,
     pub menu_open: bool,
     pub dialog: Option<Dialog>,
@@ -715,6 +718,7 @@ impl App {
             events: events_rx,
             net: NetworkStats::default(),
             decode: DecodeStats::default(),
+            audio_stats: AudioStatsSnapshot::default(),
             ready: false,
             menu_open: false,
             dialog: None,
@@ -1113,6 +1117,9 @@ impl App {
         if let Some(v) = &s.video {
             s.decode = v.stats.lock().clone();
         }
+        if let Some(a) = &s.audio {
+            s.audio_stats = a.stats();
+        }
         while let Ok(ev) = s.events.try_recv() {
             match ev {
                 StreamEvent::Connected => tracing::info!("transport connected"),
@@ -1171,6 +1178,17 @@ impl App {
                             distance_p95 = format!("{:.2}", s.decode.distance_p95),
                             duplicate_threshold = format!("{:.2}", s.decode.duplicate_threshold),
                             target_skipped = s.decode.target_skipped,
+                            input_latency_ms = format!("{:.2}", s.net.input_latency_ms),
+                            input_latency_avg_ms = format!("{:.2}", s.net.input_latency_avg_ms),
+                            input_latency_max_ms = format!("{:.2}", s.net.input_latency_max_ms),
+                            input_samples = s.net.input_samples,
+                            input_coalesced = s.net.input_coalesced,
+                            input_dropped = s.net.input_dropped,
+                            audio_target_ms = s.audio_stats.target_ms,
+                            audio_device_ms = format!("{:.1}", s.audio_stats.device_latency_ms),
+                            audio_queue_ms = format!("{:.1}", s.audio_stats.queue_ms),
+                            audio_underruns = s.audio_stats.underruns,
+                            audio_overruns = s.audio_stats.overruns,
                             "stream stats"
                         );
                     }

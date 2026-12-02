@@ -435,6 +435,9 @@ struct Driver {
 
     encoder: InputEncoder,
     pads: [Option<GamepadState>; MAX_GAMEPADS],
+    pending_pad_at: [Option<Instant>; MAX_GAMEPADS],
+    input_latency_sum_ms: f64,
+    input_latency_samples: u64,
     pads_dirty: bool,
     last_gamepad_send: Instant,
     pending_metadata: Vec<FrameMetadata>,
@@ -483,6 +486,9 @@ pub(crate) fn spawn(init: DriverInit) -> Result<(StreamHandle, std::thread::Join
         playout: PlayoutBuffer::new(init.playout_ms),
         encoder: InputEncoder::with_version(init.input_version),
         pads: [None; MAX_GAMEPADS],
+        pending_pad_at: [None; MAX_GAMEPADS],
+        input_latency_sum_ms: 0.0,
+        input_latency_samples: 0,
         pads_dirty: false,
         last_gamepad_send: epoch,
         pending_metadata: Vec::new(),
@@ -681,13 +687,13 @@ impl Driver {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 Command::Gamepad(i, state) => {
-                    if let Some(slot) = self.pads.get_mut(i as usize)
-                        && slot.is_some()
-                        && *slot != Some(state)
-                    {
-                        *slot = Some(state);
-                        self.pads_dirty = true;
-                        input_changed = true;
+                    if self.set_pad(i, state, None) && self.handshake_done {
+                        self.flush_input(false);
+                    }
+                }
+                Command::GamepadAt { index, state, at } => {
+                    if self.set_pad(index, state, Some(at)) && self.handshake_done {
+                        self.flush_input(false);
                     }
                 }
                 Command::GamepadConnected(i, added) => {
@@ -698,6 +704,7 @@ impl Driver {
                             *slot = Some(GamepadState::default());
                         } else if !now_present {
                             *slot = None;
+                            self.pending_pad_at[i as usize] = None;
                         }
                         if was != now_present && self.handshake_done {
                             self.send(
@@ -746,21 +753,64 @@ impl Driver {
         Ok(Some(self.drain()?))
     }
 
+    fn set_pad(&mut self, i: u8, state: GamepadState, at: Option<Instant>) -> bool {
+        let Some(slot) = self.pads.get_mut(i as usize) else {
+            self.stats.input_dropped += 1;
+            return false;
+        };
+        if slot.is_none() {
+            self.stats.input_dropped += 1;
+            return false;
+        }
+        if *slot == Some(state) {
+            return false;
+        }
+        if self.pending_pad_at[i as usize].is_some() {
+            self.stats.input_coalesced += 1;
+        }
+        *slot = Some(state);
+        self.pads_dirty = true;
+        if let Some(at) = at {
+            let pending = &mut self.pending_pad_at[i as usize];
+            *pending = Some(pending.map_or(at, |old| old.min(at)));
+        }
+        true
+    }
+
     fn flush_input(&mut self, heartbeat: bool) {
         let include_pads = self.pads_dirty || heartbeat;
-        let pads: Vec<(u8, GamepadState)> = if include_pads {
-            self.pads
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| s.map(|s| (i as u8, s)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut pads = [(0u8, GamepadState::default()); MAX_GAMEPADS];
+        let mut count = 0;
+        if include_pads {
+            for (i, state) in self.pads.iter().enumerate() {
+                if let Some(state) = state {
+                    pads[count] = (i as u8, *state);
+                    count += 1;
+                }
+            }
+        }
+        let now = Instant::now();
+        if include_pads {
+            let mut measured = false;
+            for at in self.pending_pad_at.iter_mut().flatten() {
+                let ms = now.saturating_duration_since(*at).as_secs_f32() * 1000.0;
+                self.stats.input_latency_ms = ms;
+                self.stats.input_latency_max_ms = self.stats.input_latency_max_ms.max(ms);
+                self.input_latency_sum_ms += ms as f64;
+                self.input_latency_samples += 1;
+                self.stats.input_samples = self.input_latency_samples;
+                self.stats.input_latency_avg_ms =
+                    (self.input_latency_sum_ms / self.input_latency_samples as f64) as f32;
+                measured = true;
+            }
+            if measured {
+                self.pending_pad_at = [None; MAX_GAMEPADS];
+            }
+        }
         let ts = self.ms();
         let metadata = std::mem::take(&mut self.pending_metadata);
         let keys = std::mem::take(&mut self.pending_keys);
-        if let Some(pkt) = self.encoder.encode(ts, &metadata, &pads, &keys) {
+        if let Some(pkt) = self.encoder.encode(ts, &metadata, &pads[..count], &keys) {
             self.send(ChannelKind::Input, true, pkt);
         }
         if include_pads {
@@ -922,7 +972,6 @@ impl Driver {
                 Some(ChannelKind::Message) => self.on_message(&d.data),
                 Some(ChannelKind::Input) => {
                     match parse_server_packet(&d.data, self.encoder.version()) {
-                        Some(ServerInput::Vibration(_)) => {}
                         Some(ServerInput::VideoSize { width, height }) => {
                             let _ = self
                                 .sinks

@@ -8,6 +8,7 @@ mod ui;
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -217,6 +218,7 @@ impl Shell {
     }
 
     fn on_key(&mut self, ev: KeyEvent) {
+        let at = Instant::now();
         let down = ev.state == ElementState::Pressed;
         let code = match ev.physical_key {
             PhysicalKey::Code(c) => Some(c),
@@ -245,7 +247,8 @@ impl Shell {
             if !ev.repeat
                 && let Some(c) = code
             {
-                self.pads.handle_key(c, down);
+                self.pads.handle_key(c, down, at);
+                self.pads.flush(&self.shared, &self.ui_tx);
             }
             return;
         }
@@ -285,6 +288,9 @@ impl ApplicationHandler<AppEvent> for Shell {
             WindowEvent::Focused(focused) => {
                 if !focused {
                     self.pads.release_keyboard();
+                    if self.shared.game_input().is_some() {
+                        self.pads.flush(&self.shared, &self.ui_tx);
+                    }
                 }
                 self.ui(UiMsg::Input(UiInput::Focus(focused)));
             }
@@ -338,6 +344,9 @@ impl ApplicationHandler<AppEvent> for Shell {
                 if self.pads.handle_event(ev, &self.shared) {
                     self.ui(UiMsg::Gamepads(self.pads.names()));
                 }
+                if self.shared.game_input().is_some() {
+                    self.pads.flush(&self.shared, &self.ui_tx);
+                }
             }
             AppEvent::Main(msg) => match msg {
                 MainMsg::SetFullscreen(on) => self.set_fullscreen(on),
@@ -348,7 +357,12 @@ impl ApplicationHandler<AppEvent> for Shell {
                         w.set_cursor_visible(on);
                     }
                 }
-                MainMsg::PressNexus => self.pads.pulse_nexus(),
+                MainMsg::PressNexus => {
+                    self.pads.pulse_nexus();
+                    if self.shared.game_input().is_some() {
+                        self.pads.flush(&self.shared, &self.ui_tx);
+                    }
+                }
                 MainMsg::Quit => event_loop.exit(),
             },
         }
