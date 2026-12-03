@@ -9,7 +9,7 @@ of wrapping the web player in Electron, every stage of the pipeline is native
 and tuned for picture quality, frame rate and latency:
 
 ```
-UDP ─► str0m (WebRTC, sans-IO) ─► H.264 frames ─► VideoToolbox (Mac) / VA-API (Deck) / OpenH264 (Windows) ─► wgpu (YUV→RGB + optional FSR1 / CAS) ─► display
+UDP ─► str0m (WebRTC, sans-IO) ─► H.264 frames ─► VideoToolbox (Mac) / VA-API (Deck) / Media Foundation or OpenH264 (Windows) ─► wgpu (YUV→RGB + optional FSR1 / CAS) ─► display
                      ▲                                                                                        
 controller events (gilrs, own thread) ─► input packets (sent immediately, no polling loop)
 ```
@@ -47,7 +47,7 @@ Start Menu shortcut.
 | Resolution / bitrate | 720p or 1080p (`windows` device profile) | **1080p high-bitrate profile by default** (`tizen` device profile, the trick Better xCloud uses) |
 | H.264 profile | Main preferred via `setCodecPreferences` | Main preferred too, plus an optional High-profile offer |
 | Jitter buffer | Chromium's adaptive playout delay buffer | **adaptive 40–150 ms reorder/playout buffer** (default 50 ms) paced from RTP timestamps; `NIMBUS_PLAYOUT_MS` tunes or disables it |
-| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**; DMA-BUF import into Vulkan when the driver exposes it, otherwise CPU transfer. Windows: bundled **OpenH264** CPU decode. One frame in → one frame out after playout ordering |
+| Decode | Chromium pipeline (VA-API often disabled on Linux, i.e. software decode on the Deck) | Mac: **VideoToolbox called directly**, decoded frames rendered straight from GPU memory (zero copy). Deck: FFmpeg's H.264 decoder with **VA-API**; DMA-BUF import into Vulkan when the driver exposes it, otherwise CPU transfer. Windows: Media Foundation **hardware decode** with bundled OpenH264 CPU fallback. One frame in → one frame out after playout ordering |
 | Presentation | `<video>` / canvas through the browser compositor | dedicated render thread, paced playout deadlines, "latest frame wins" mailbox, selectable mailbox / FIFO(1) / immediate presentation |
 | Controller input | `navigator.getGamepads()` polled every 16 ms | **event driven**: a dedicated thread blocks on the controller (IOKit HID on Mac, evdev on the Deck) and every change/release is flushed immediately (+16 ms heartbeat); F1 reports app-event→packet latency plus coalesced/dropped counters |
 | Packet loss | frozen until a keyframe arrives | same freeze-until-keyframe behaviour (PLI + control message), but resumes after 700 ms if the encoder uses intra refresh instead |
@@ -126,7 +126,7 @@ Plain `cargo …` commands work too inside a mise-activated shell.
 
 ### Windows
 
-Windows uses the bundled OpenH264 decoder and needs the Rust MSVC toolchain
+Windows prefers the Media Foundation hardware H.264 decoder, with the bundled OpenH264 decoder as fallback. It needs the Rust MSVC toolchain
 plus `nasm` for the decoder build. Install `nasm` (for example
 `choco install nasm`) and make it available on `PATH`. In PowerShell:
 
@@ -136,7 +136,8 @@ packaging/windows/build.ps1
 ```
 
 `packaging/windows/build.ps1` writes `target/windows/nimbus-windows-x86_64.zip`
-and `SHA256SUMS`. Windows uses CPU decode; hardware VA-API/DMA-BUF and the
+and `SHA256SUMS`. If no Media Foundation hardware decoder is available, OpenH264
+CPU decode is used; Settings → Advanced can force it. VA-API/DMA-BUF and the
 SteamOS-specific Doctor actions do not apply.
 
 ### Steam Deck
@@ -251,7 +252,7 @@ crates/xcloud   protocol library (no UI): auth, GSSV API, catalog, WebRTC sessio
                 (str0m driver on a dedicated mio thread), input/control/message
                 channel protocols, ICE/Teredo helpers, mock server example
 crates/media    H.264 decoding (VideoToolbox + zero-copy Metal on Mac, FFmpeg/VA-API
-                on the Deck, OpenH264 on Windows) and pure-Rust Opus decoding
+                on the Deck, Media Foundation/OpenH264 on Windows) and pure-Rust Opus decoding
 crates/nimbus   the app: winit window, gilrs controllers, cpal audio, wgpu renderer,
                 egui UI
 packaging/      macOS .app / DMG / release scripts, Linux/Steam Deck Docker build,
@@ -296,9 +297,9 @@ scripts/        build-ffmpeg.sh (Deck build), install-deck.sh, mock-media.sh, mo
   options are grouped separately; zero-copy and start-fullscreen are next-stream
   / next-launch settings, while playout, presentation, forced FPS, upscaling
   and sharpening apply live.
-* Windows uses the bundled OpenH264 CPU decoder; there is no Media Foundation
-  or D3D11VA path yet. Self-update is supported only for the Linux/Steam Deck
-  build.
+* Windows uses Media Foundation hardware H.264 decode when available, with
+  bundled OpenH264 CPU fallback. Settings → Advanced can force software decode.
+  Self-update is supported only for the Linux/Steam Deck build.
 * The Steam Deck still uses FFmpeg (H.264 + VA-API only). The DMA-BUF import
   path requires `VULKAN_EXTERNAL_MEMORY_DMA_BUF` plus
   `VK_KHR_external_semaphore_fd`; when they are present the decoder imports one

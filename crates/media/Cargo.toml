@@ -1,6 +1,6 @@
 [package]
 name = "nimbus-media"
-description = "Low-latency H.264 / Opus decoding: VideoToolbox (Apple Silicon), VA-API (Steam Deck), OpenH264 (Windows)"
+description = "Low-latency H.264 / Opus decoding: VideoToolbox (Apple Silicon), VA-API (Steam Deck), Media Foundation with OpenH264 fallback (Windows)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

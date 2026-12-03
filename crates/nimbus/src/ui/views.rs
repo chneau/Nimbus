@@ -1155,6 +1155,18 @@ impl SettingsUi {
                     &[(false, "Hardware (VA-API)"), (true, "Software (FFmpeg)")],
                 );
             }
+            #[cfg(target_os = "windows")]
+            {
+                self.changed |= choice(
+                    ui,
+                    "H.264 decoding",
+                    &mut self.settings.software_decode,
+                    &[
+                        (false, "Hardware (Media Foundation)"),
+                        (true, "Software (OpenH264)"),
+                    ],
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 let reset = ui.add(egui::Button::new("Reset settings").min_size(vec2(180.0, 38.0)));
                 focus_scroll(ui, &reset);

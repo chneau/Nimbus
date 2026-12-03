@@ -173,7 +173,7 @@ Non-negotiable invariants:
 - Only Apple Silicon macOS, x86_64 Linux/Steam Deck, and x86_64 Windows are
   supported. The compile-time gate in `crates/media/src/lib.rs` is
   intentional; adding another platform is a product decision requiring explicit
-  approval. Windows uses the bundled OpenH264 CPU decoder.
+  approval. Windows prefers Media Foundation hardware decode with the bundled OpenH264 CPU fallback.
 - Account state is centralised in `Account`. Token caches, refreshes and the
   atomic `0600` token file are not bypassed by ad-hoc HTTP calls.
 - The UI is controller-first: every screen is reachable with D-pad/stick, A and
