@@ -1350,10 +1350,11 @@ impl Renderer {
         #[cfg(target_os = "linux")]
         let _ = self.device.poll(wgpu::PollType::Poll);
         let surface_start = Instant::now();
+        let mut reconfigure_after_present = false;
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                self.surface.configure(&self.device, &self.config);
+                reconfigure_after_present = true;
                 Some(t)
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -1610,6 +1611,9 @@ impl Renderer {
         let presented = frame.is_some();
         if let Some(frame) = frame {
             self.queue.present(frame);
+        }
+        if reconfigure_after_present {
+            self.surface.configure(&self.device, &self.config);
         }
         let presented_at = Instant::now();
         if let Some(((buf, bpr), path)) = shot {

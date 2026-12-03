@@ -1734,6 +1734,8 @@ impl App {
                             video_queue_stalls = s.net.video_queue_stalls,
                             video_queue_keyframe_requests = s.net.video_queue_keyframe_requests,
                             keyframe_requests = s.net.keyframe_requests,
+                            rtt_ms = s.net.rtt_ms.map(|v| format!("{v:.1}")),
+                            candidate = s.net.candidate.as_deref(),
                             "stream stats"
                         );
                     }
