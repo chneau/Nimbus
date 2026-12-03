@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -10,7 +11,7 @@ use xcloud::stream::CodecPreference;
 use super::app::{App, DoctorAction, Load, LoginState, Screen, StreamTarget, Tab};
 use super::images::Images;
 use super::style::{ACCENT, ACCENT_BRIGHT, BG_CARD, BG_CARD_HOVER, TEXT_DIM, paint_focus_ring};
-use crate::settings::{PresentPref, Preset, UI_SCALES, Upscaling};
+use crate::settings::{PresentPref, Preset, Settings, UI_SCALES, Upscaling};
 use crate::shared::MainMsg;
 use crate::update::{self, UpdateState};
 
@@ -811,67 +812,130 @@ fn choice_focus<T: PartialEq + Copy>(
     changed
 }
 
-fn settings(app: &mut App, ui: &mut Ui) {
-    clear_settings_rows(ui);
-    let mut changed = false;
-    let mut region_changed = false;
-    let mut sign_out = false;
-    let mut reset_settings = false;
-    let mut export_diagnostics = false;
-    let mut check_updates = false;
-    let mut prepare_update = false;
-    let mut install_update = false;
-    let mut cancel_update = false;
-    let mut open_release = None;
-    let focus_reset = app.request_focus_reset;
-    let reduce_motion = app.settings.reduce_motion;
-    let scroll = app.ui_scroll;
-    let settings_scroll = egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+fn settings_card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, Color32::from_rgb(48, 54, 51)))
+        .corner_radius(12)
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.scroll_with_delta(scroll);
-            let s = &mut app.settings;
-            section_title(ui, "Interface");
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            section_title(ui, title);
+            add(ui);
+        });
+    ui.add_space(12.0);
+}
+
+fn dropdown<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let selected = options
+        .iter()
+        .find(|(v, _)| *v == *value)
+        .map_or("—", |(_, text)| *text);
+    let width = (ui.available_width() - 250.0).clamp(180.0, 420.0);
+    let mut changed = false;
+    let response = ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(220.0, 36.0), Sense::hover());
+        ui.painter().text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(17.0),
+            Color32::from_gray(200),
+        );
+        let combo = egui::ComboBox::from_id_salt(label)
+            .width(width)
+            .height(340.0)
+            .selected_text(selected)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (v, text) in options {
+                    let r = ui.selectable_label(*v == *value, *text);
+                    if r.clicked() && *v != *value {
+                        *value = *v;
+                        changed = true;
+                    }
+                }
+            });
+        focus_scroll(ui, &combo.response);
+    });
+    record_settings_row(ui, response.response.rect);
+    changed
+}
+
+struct SettingsUi {
+    settings: Settings,
+    regions: Vec<String>,
+    update: UpdateState,
+    mock: bool,
+    logs: PathBuf,
+    renderer_info: String,
+    focus_reset: bool,
+    reduce_motion: bool,
+    changed: bool,
+    region_changed: bool,
+    sign_out: bool,
+    reset_settings: bool,
+    export_diagnostics: bool,
+    check_updates: bool,
+    prepare_update: bool,
+    install_update: bool,
+    cancel_update: bool,
+    open_release: Option<String>,
+}
+
+impl SettingsUi {
+    fn interface(&mut self, ui: &mut Ui) {
+        settings_card(ui, "Interface & region", |ui| {
             let scales: Vec<(f32, &str)> = UI_SCALES
                 .iter()
-                .map(|s| (*s, match *s { 0.9 => "90%", 1.0 => "100%", 1.1 => "110%", _ => "125%" }))
+                .map(|s| {
+                    (
+                        *s,
+                        match *s {
+                            0.9 => "90%",
+                            1.0 => "100%",
+                            1.1 => "110%",
+                            _ => "125%",
+                        },
+                    )
+                })
                 .collect();
-            changed |= choice(ui, "Interface scale", &mut s.ui_scale, &scales);
-            changed |= choice(
+            self.changed |= choice(ui, "Interface scale", &mut self.settings.ui_scale, &scales);
+            self.changed |= choice(
                 ui,
                 "Reduce motion",
-                &mut s.reduce_motion,
+                &mut self.settings.reduce_motion,
                 &[(false, "Off"), (true, "On")],
+            );
+            self.changed |= choice(
+                ui,
+                "Fullscreen while playing",
+                &mut self.settings.fullscreen_on_stream,
+                &[(true, "On"), (false, "Off")],
+            );
+            self.changed |= choice(
+                ui,
+                "Start fullscreen",
+                &mut self.settings.start_fullscreen,
+                &[(true, "On"), (false, "Off")],
+            );
+            self.changed |= choice(
+                ui,
+                "Statistics overlay",
+                &mut self.settings.show_stats,
+                &[(true, "On"), (false, "Off")],
             );
             ui.label(
                 RichText::new(
-                    "Scale and reduced motion apply immediately. 100% is tuned for 1280×800; reduce motion disables spinners and scroll animation.",
+                    "Display and motion apply immediately. Start fullscreen applies on the next launch; market language and cloud region apply on the next stream.",
                 )
                 .color(TEXT_DIM),
-            );
-            ui.add_space(14.0);
-            section_title(ui, "Stream quality");
-            ui.label(RichText::new("Resolution, codec, bitrate, market and region apply on the next stream.").color(TEXT_DIM));
-            let res: Vec<(Resolution, &str)> =
-                Resolution::ALL.iter().map(|r| (*r, r.label())).collect();
-            changed |= choice_focus(ui, "Resolution", &mut s.resolution, &res, focus_reset);
-            let codecs: Vec<(CodecPreference, &str)> = CodecPreference::ALL
-                .iter()
-                .map(|c| (*c, c.label()))
-                .collect();
-            changed |= choice(ui, "H.264 profile", &mut s.codec, &codecs);
-            changed |= choice(
-                ui,
-                "Max bitrate",
-                &mut s.max_bitrate_mbps,
-                &[
-                    (0, "Unlimited"),
-                    (40, "40 Mbps"),
-                    (25, "25 Mbps"),
-                    (15, "15 Mbps"),
-                    (8, "8 Mbps"),
-                ],
             );
             let locales = [
                 ("en-US", "English (US)"),
@@ -883,49 +947,86 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 ("ja-JP", "Japanese"),
                 ("pt-BR", "Portuguese (BR)"),
             ];
-            let mut locale = s.locale.as_str();
-            if choice(ui, "Market language", &mut locale, &locales) {
-                s.locale = locale.to_owned();
-                changed = true;
-                region_changed = true;
+            let mut locale = self.settings.locale.as_str();
+            if dropdown(ui, "Market language", &mut locale, &locales) {
+                self.settings.locale = locale.to_owned();
+                self.changed = true;
+                self.region_changed = true;
             }
-            let regions: Vec<String> = match &app.cloud {
-                Load::Loaded(lib) if lib.regions.len() > 1 => lib.regions.clone(),
-                _ => Vec::new(),
-            };
-            if !regions.is_empty() {
-                let s = &mut app.settings;
+            let regions = self.regions.clone();
+            if regions.len() > 1 {
                 let mut opts: Vec<(Option<&str>, &str)> = vec![(None, "Automatic")];
                 opts.extend(regions.iter().map(|r| (Some(r.as_str()), r.as_str())));
-                let mut current = s.xcloud_region.as_deref();
-                if choice(ui, "Cloud region", &mut current, &opts) {
-                    s.xcloud_region = current.map(str::to_owned);
-                    changed = true;
-                    region_changed = true;
+                let mut current = self.settings.xcloud_region.as_deref();
+                if dropdown(ui, "Cloud region", &mut current, &opts) {
+                    self.settings.xcloud_region = current.map(str::to_owned);
+                    self.changed = true;
+                    self.region_changed = true;
                 }
+            } else {
+                ui.label(RichText::new("Cloud regions appear after signing in.").color(TEXT_DIM));
             }
-            let s = &mut app.settings;
-            ui.add_space(14.0);
-            section_title(ui, "Video");
-            ui.label(RichText::new("Presentation, playout, forced FPS, upscaling and sharpening apply immediately. Fullscreen-on-connect applies next stream.").color(TEXT_DIM));
+        });
+    }
+
+    fn stream(&mut self, ui: &mut Ui) {
+        settings_card(ui, "Stream quality", |ui| {
+            ui.label(
+                RichText::new("Resolution, codec and bitrate apply on the next stream.")
+                    .color(TEXT_DIM),
+            );
+            let res: Vec<(Resolution, &str)> =
+                Resolution::ALL.iter().map(|r| (*r, r.label())).collect();
+            self.changed |= choice_focus(
+                ui,
+                "Resolution",
+                &mut self.settings.resolution,
+                &res,
+                self.focus_reset,
+            );
+            let codecs: Vec<(CodecPreference, &str)> = CodecPreference::ALL
+                .iter()
+                .map(|c| (*c, c.label()))
+                .collect();
+            self.changed |= choice(ui, "H.264 profile", &mut self.settings.codec, &codecs);
+            self.changed |= dropdown(
+                ui,
+                "Max bitrate",
+                &mut self.settings.max_bitrate_mbps,
+                &[
+                    (0, "Unlimited"),
+                    (40, "40 Mbps"),
+                    (25, "25 Mbps"),
+                    (15, "15 Mbps"),
+                    (8, "8 Mbps"),
+                ],
+            );
+        });
+    }
+
+    fn video(&mut self, ui: &mut Ui) {
+        settings_card(ui, "Video", |ui| {
+            ui.label(
+                RichText::new("Presentation and sharpening apply immediately.").color(TEXT_DIM),
+            );
             let presets: Vec<(Preset, &str)> =
                 Preset::ALL.iter().map(|p| (*p, p.label())).collect();
-            let mut preset = s.preset;
+            let mut preset = self.settings.preset;
             if choice(ui, "Preset", &mut preset, &presets) {
-                s.apply_preset(preset);
-                changed = true;
+                self.settings.apply_preset(preset);
+                self.changed = true;
             }
             if focus_button(ui, "Apply preset").clicked() {
-                s.apply_preset(s.preset);
-                changed = true;
+                self.settings.apply_preset(self.settings.preset);
+                self.changed = true;
             }
             let presents: Vec<(PresentPref, &str)> =
                 PresentPref::ALL.iter().map(|p| (*p, p.label())).collect();
-            changed |= choice(ui, "Presentation", &mut s.present, &presents);
-            changed |= choice(
+            self.changed |= choice(ui, "Presentation", &mut self.settings.present, &presents);
+            self.changed |= dropdown(
                 ui,
                 "Playout buffer",
-                &mut s.playout_ms,
+                &mut self.settings.playout_ms,
                 &[
                     (0, "Off"),
                     (30, "30 ms"),
@@ -935,16 +1036,16 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     (150, "150 ms"),
                 ],
             );
-            changed |= choice(
+            self.changed |= dropdown(
                 ui,
                 "Forced presentation FPS",
-                &mut s.present_fps,
+                &mut self.settings.present_fps,
                 &[(0, "Off"), (24, "24"), (30, "30"), (40, "40"), (60, "60")],
             );
             let upscalers: Vec<(Upscaling, &str)> =
                 Upscaling::ALL.iter().map(|u| (*u, u.label())).collect();
-            changed |= choice(ui, "Upscaling", &mut s.upscaling, &upscalers);
-            if s.upscaling == Upscaling::Fsr {
+            self.changed |= choice(ui, "Upscaling", &mut self.settings.upscaling, &upscalers);
+            if self.settings.upscaling == Upscaling::Fsr {
                 ui.label(
                     RichText::new(
                         "EASU upscales when the stream is smaller than the display; RCAS uses the sharpening strength.",
@@ -952,8 +1053,8 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     .color(TEXT_DIM),
                 );
             }
-            let mut sharp = (s.sharpness * 100.0).round() as u32;
-            if choice(
+            let mut sharp = (self.settings.sharpness * 100.0).round() as u32;
+            if dropdown(
                 ui,
                 "Sharpening",
                 &mut sharp,
@@ -967,103 +1068,104 @@ fn settings(app: &mut App, ui: &mut Ui) {
                     (90, "Max"),
                 ],
             ) {
-                s.sharpness = sharp as f32 / 100.0;
-                changed = true;
+                self.settings.sharpness = sharp as f32 / 100.0;
+                self.changed = true;
             }
-            changed |= choice(
-                ui,
-                "Fullscreen while playing",
-                &mut s.fullscreen_on_stream,
-                &[(true, "On"), (false, "Off")],
+        });
+    }
+
+    fn controls(&mut self, ui: &mut Ui) {
+        settings_card(ui, "Controls & audio", |ui| {
+            ui.label(
+                RichText::new(
+                    "Deadzone applies immediately; audio buffer applies on the next stream.",
+                )
+                .color(TEXT_DIM),
             );
-            changed |= choice(
-                ui,
-                "Statistics overlay",
-                &mut s.show_stats,
-                &[(true, "On"), (false, "Off")],
-            );
-            ui.add_space(14.0);
-            section_title(ui, "Controls & audio");
-            ui.label(RichText::new("Deadzone applies immediately; audio buffer applies on the next stream.").color(TEXT_DIM));
-            let mut dz = (s.deadzone * 100.0).round() as u32;
-            if choice(
+            let mut dz = (self.settings.deadzone * 100.0).round() as u32;
+            if dropdown(
                 ui,
                 "Stick deadzone",
                 &mut dz,
                 &[(0, "0%"), (5, "5%"), (8, "8%"), (12, "12%"), (18, "18%")],
             ) {
-                s.deadzone = dz as f32 / 100.0;
-                changed = true;
+                self.settings.deadzone = dz as f32 / 100.0;
+                self.changed = true;
             }
-            changed |= choice(
+            self.changed |= dropdown(
                 ui,
                 "Audio buffer",
-                &mut s.audio_buffer_ms,
+                &mut self.settings.audio_buffer_ms,
                 &[(20, "20 ms"), (40, "40 ms"), (60, "60 ms"), (100, "100 ms")],
             );
-            ui.add_space(14.0);
-            section_title(ui, "Advanced");
+        });
+    }
+
+    fn advanced(&mut self, ui: &mut Ui) {
+        settings_card(ui, "Advanced", |ui| {
             ui.label(
-                RichText::new(
-                    "Risky options. Zero-copy (Linux) applies immediately; decoding and start-fullscreen apply on the next stream or launch.",
-                )
-                .color(TEXT_DIM),
+                RichText::new("Decoding applies on the next stream or launch.").color(TEXT_DIM),
             );
             #[cfg(target_os = "linux")]
             {
-                changed |= choice(
+                self.changed |= choice(
                     ui,
                     "Zero-copy DMA-BUF",
-                    &mut s.zero_copy,
+                    &mut self.settings.zero_copy,
                     &[(true, "On"), (false, "Off (CPU transfer)")],
                 );
-                changed |= choice(
+                self.changed |= choice(
                     ui,
                     "H.264 decoding",
-                    &mut s.software_decode,
+                    &mut self.settings.software_decode,
                     &[(false, "Hardware (VA-API)"), (true, "Software (FFmpeg)")],
                 );
             }
-            changed |= choice(
-                ui,
-                "Start fullscreen",
-                &mut s.start_fullscreen,
-                &[(true, "On"), (false, "Off")],
-            );
-            let reset = ui.add(egui::Button::new("Reset settings to defaults").min_size(vec2(260.0, 38.0)));
-            focus_scroll(ui, &reset);
-            if reset.clicked() {
-                reset_settings = true;
-            }
-            let export = ui.add(egui::Button::new("Export diagnostics").min_size(vec2(260.0, 38.0)));
-            focus_scroll(ui, &export);
-            if export.clicked() {
-                export_diagnostics = true;
-            }
-            ui.label(
-                RichText::new(format!("Logs: {}", app.paths.logs().display())).color(TEXT_DIM),
+            ui.horizontal_wrapped(|ui| {
+                let reset = ui.add(egui::Button::new("Reset settings").min_size(vec2(180.0, 38.0)));
+                focus_scroll(ui, &reset);
+                if reset.clicked() {
+                    self.reset_settings = true;
+                }
+                let export =
+                    ui.add(egui::Button::new("Export diagnostics").min_size(vec2(200.0, 38.0)));
+                focus_scroll(ui, &export);
+                if export.clicked() {
+                    self.export_diagnostics = true;
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Logs: {}", self.logs.display())).color(TEXT_DIM),
+                )
+                .truncate(),
             );
             if let Ok(v) = std::env::var("NIMBUS_PLAYOUT_MS") {
-                ui.label(
-                    RichText::new(format!(
-                        "NIMBUS_PLAYOUT_MS={v} overrides the playout target at stream start."
-                    ))
-                    .color(TEXT_DIM),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "NIMBUS_PLAYOUT_MS={v} overrides the playout target at stream start."
+                        ))
+                        .color(TEXT_DIM),
+                    )
+                    .truncate(),
                 );
             }
-            ui.add_space(14.0);
-            section_title(ui, "Account");
-            if app.mock.is_some() {
+        });
+    }
+
+    fn account(&mut self, ui: &mut Ui) {
+        settings_card(ui, "Account & updates", |ui| {
+            if self.mock {
                 ui.label("Mock mode (no account).");
             } else {
                 let r = ui.add(egui::Button::new("Sign out").min_size(vec2(160.0, 38.0)));
                 focus_scroll(ui, &r);
                 if r.clicked() {
-                    sign_out = true;
+                    self.sign_out = true;
                 }
             }
-            ui.add_space(14.0);
-            section_title(ui, "About & updates");
+            ui.add_space(8.0);
             ui.label(
                 RichText::new(format!(
                     "Nimbus {} · build {} · commit {}",
@@ -1073,29 +1175,30 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 ))
                 .color(TEXT_DIM),
             );
+            ui.label(RichText::new(format!("GPU: {}", self.renderer_info)).color(TEXT_DIM));
             ui.label(
-                RichText::new(format!("GPU: {}", app.renderer_info)).color(TEXT_DIM),
+                RichText::new(
+                    "Updates are checked against GitHub releases, SHA-256 verified, and installed only after confirmation. Linux/Steam Deck can replace the running install; Windows and macOS use the published installer.",
+                )
+                .color(TEXT_DIM),
             );
-            ui.label(
-                RichText::new("Deck builds are checked against GitHub releases. Downloads are SHA-256 verified before replacing ~/Applications/nimbus.")
-                    .color(TEXT_DIM),
-            );
-            match &app.update {
+            let update = self.update.clone();
+            match &update {
                 UpdateState::Idle => {
                     if focus_button(ui, "Check for updates").clicked() {
-                        check_updates = true;
+                        self.check_updates = true;
                     }
                 }
                 UpdateState::Checking => {
                     ui.horizontal(|ui| {
-                        busy(ui, reduce_motion, 20.0);
+                        busy(ui, self.reduce_motion, 20.0);
                         ui.label("Checking GitHub releases…");
                     });
                 }
                 UpdateState::UpToDate => {
-                    ui.label("Nimbus is up to date with the latest Deck release.");
+                    ui.label("Nimbus is up to date with the latest release.");
                     if focus_button(ui, "Check again").clicked() {
-                        check_updates = true;
+                        self.check_updates = true;
                     }
                 }
                 UpdateState::Available(release) => {
@@ -1115,19 +1218,24 @@ fn settings(app: &mut App, ui: &mut Ui) {
                             .color(TEXT_DIM),
                         );
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if focus_button(ui, "View release notes").clicked() {
-                            open_release = Some(release.notes_url.clone());
+                            self.open_release = Some(release.notes_url.clone());
                         }
                         if cfg!(target_os = "linux") {
                             if focus_button(ui, "Download & install").clicked() {
-                                prepare_update = true;
+                                self.prepare_update = true;
                             }
                         } else {
-                            ui.label(RichText::new("Deck installs run on Linux/Steam Deck only.").color(TEXT_DIM));
+                            ui.label(
+                                RichText::new(
+                                    "Use the platform installer to update on this device.",
+                                )
+                                .color(TEXT_DIM),
+                            );
                         }
                         if focus_button(ui, "Check again").clicked() {
-                            check_updates = true;
+                            self.check_updates = true;
                         }
                     });
                 }
@@ -1140,24 +1248,26 @@ fn settings(app: &mut App, ui: &mut Ui) {
                         .color(ACCENT_BRIGHT),
                     );
                     ui.label(
-                        RichText::new("Updates and streams are mutually exclusive. Finish or disconnect the stream before installing; starting a stream is disabled while installing. The old binary stays in place until installation succeeds.")
-                            .color(TEXT_DIM),
+                        RichText::new(
+                            "Updates and streams are mutually exclusive. Finish or disconnect the stream before installing; starting a stream is disabled while installing. The old binary stays in place until installation succeeds.",
+                        )
+                        .color(TEXT_DIM),
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if focus_button(ui, "Confirm install").clicked() {
-                            install_update = true;
+                            self.install_update = true;
                         }
                         if focus_button(ui, "Cancel").clicked() {
-                            cancel_update = true;
+                            self.cancel_update = true;
                         }
                         if focus_button(ui, "Release notes").clicked() {
-                            open_release = Some(release.notes_url.clone());
+                            self.open_release = Some(release.notes_url.clone());
                         }
                     });
                 }
                 UpdateState::Installing => {
                     ui.horizontal(|ui| {
-                        busy(ui, reduce_motion, 20.0);
+                        busy(ui, self.reduce_motion, 20.0);
                         ui.label("Downloading, verifying and installing…");
                     });
                 }
@@ -1171,22 +1281,78 @@ fn settings(app: &mut App, ui: &mut Ui) {
                 UpdateState::Failed(error) => {
                     ui.label(RichText::new(error).color(Color32::from_rgb(255, 120, 120)));
                     if focus_button(ui, "Check again").clicked() {
-                        check_updates = true;
+                        self.check_updates = true;
                     }
                 }
             }
-            changed |= choice(
+            self.changed |= choice(
                 ui,
                 "Check for updates on start",
-                &mut app.settings.check_updates_on_start,
+                &mut self.settings.check_updates_on_start,
                 &[(true, "On"), (false, "Off")],
             );
-            ui.label(
-                RichText::new(
-                    "Playout and video presentation apply immediately. Codec, resolution and bitrate apply on the next stream.",
-                )
-                .color(TEXT_DIM),
-            );
+        });
+    }
+}
+
+fn settings(app: &mut App, ui: &mut Ui) {
+    clear_settings_rows(ui);
+    let regions: Vec<String> = match &app.cloud {
+        Load::Loaded(lib) if lib.regions.len() > 1 => lib.regions.clone(),
+        _ => Vec::new(),
+    };
+    let mut state = SettingsUi {
+        settings: app.settings.clone(),
+        regions,
+        update: app.update.clone(),
+        mock: app.mock.is_some(),
+        logs: app.paths.logs(),
+        renderer_info: app.renderer_info.clone(),
+        focus_reset: app.request_focus_reset,
+        reduce_motion: app.settings.reduce_motion,
+        changed: false,
+        region_changed: false,
+        sign_out: false,
+        reset_settings: false,
+        export_diagnostics: false,
+        check_updates: false,
+        prepare_update: false,
+        install_update: false,
+        cancel_update: false,
+        open_release: None,
+    };
+    let scroll = app.ui_scroll;
+    let settings_scroll = egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| {
+            ui.scroll_with_delta(scroll);
+            if ui.available_width() >= 1600.0 {
+                ui.columns(3, |cols| {
+                    state.interface(&mut cols[0]);
+                    state.stream(&mut cols[0]);
+                    state.video(&mut cols[1]);
+                    state.controls(&mut cols[2]);
+                    state.advanced(&mut cols[2]);
+                    state.account(&mut cols[2]);
+                });
+            } else if ui.available_width() >= 1080.0 {
+                ui.columns(2, |cols| {
+                    state.interface(&mut cols[0]);
+                    state.stream(&mut cols[0]);
+                    state.video(&mut cols[0]);
+                    state.controls(&mut cols[1]);
+                    state.advanced(&mut cols[1]);
+                    state.account(&mut cols[1]);
+                });
+            } else {
+                state.interface(ui);
+                state.stream(ui);
+                state.video(ui);
+                state.controls(ui);
+                state.advanced(ui);
+                state.account(ui);
+            }
         });
     let bottom = ui
         .max_rect()
@@ -1199,6 +1365,32 @@ fn settings(app: &mut App, ui: &mut Ui) {
         bottom,
         settings_mask(ui, bottom, scroll_bottom_margin(ui)),
     );
+    let SettingsUi {
+        settings,
+        changed,
+        region_changed,
+        sign_out,
+        reset_settings,
+        export_diagnostics,
+        check_updates,
+        prepare_update,
+        install_update,
+        cancel_update,
+        open_release,
+        ..
+    } = state;
+    app.settings = settings;
+    if reset_settings {
+        app.settings = Settings::default();
+        app.request_focus_reset = true;
+    }
+    if changed || reset_settings {
+        app.save_settings();
+    }
+    if region_changed || reset_settings {
+        app.cloud = Load::NotLoaded;
+        app.refresh_cloud();
+    }
     if let Some(url) = open_release {
         let _ = webbrowser::open(&url);
     }
@@ -1216,19 +1408,6 @@ fn settings(app: &mut App, ui: &mut Ui) {
     }
     if export_diagnostics {
         app.export_diagnostics();
-    }
-    if reset_settings {
-        app.settings = crate::settings::Settings::default();
-        app.request_focus_reset = true;
-        changed = true;
-        region_changed = true;
-    }
-    if changed {
-        app.save_settings();
-    }
-    if region_changed {
-        app.cloud = Load::NotLoaded;
-        app.refresh_cloud();
     }
     if sign_out {
         app.sign_out();

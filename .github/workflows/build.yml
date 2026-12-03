@@ -98,10 +98,12 @@ jobs:
           LATEST=$( { gh release list --limit 100 --json tagName --jq '.[].tagName'; gh release view latest --json name --jq '.name' 2>/dev/null || true; } | sed -n 's/.*-deck\.\([0-9][0-9]*\).*/\1/p' | sort -n | tail -1 )
           NEXT=$(( ${LATEST:-0} + 1 ))
           TAG="v${VERSION}-deck.${NEXT}"
-          mkdir -p dist
+          mkdir -p dist/windows
           tar -C artifacts/nimbus-linux-x86_64 -czf dist/nimbus-linux-x86_64.tar.gz nimbus
-          (cd dist && sha256sum nimbus-linux-x86_64.tar.gz > SHA256SUMS)
-          cp artifacts/nimbus-windows-x86_64/nimbus.exe dist/nimbus-windows-x86_64.exe
+          cp artifacts/nimbus-windows-x86_64/nimbus.exe dist/windows/nimbus.exe
+          (cd dist/windows && python3 -m zipfile -c ../nimbus-windows-x86_64.zip nimbus.exe)
+          (cd dist && sha256sum nimbus-linux-x86_64.tar.gz nimbus-windows-x86_64.zip > SHA256SUMS)
+          rm -rf dist/windows
           if gh release view latest >/dev/null 2>&1; then
             gh release edit latest --title "$TAG" --notes "Automated build $TAG"
             gh release upload latest dist/* --clobber
