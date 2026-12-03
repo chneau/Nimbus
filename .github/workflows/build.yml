@@ -27,7 +27,7 @@ jobs:
             artifact: linux-x86_64
             path: target/release/nimbus
           - name: macos-arm64
-            os: macos-15
+            os: macos-26
             artifact: macos-arm64
             path: target/release/nimbus
           - name: windows-x86_64
