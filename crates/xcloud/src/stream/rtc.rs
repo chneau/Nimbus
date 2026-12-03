@@ -23,7 +23,7 @@ use crate::protocol::input::{
 use crate::protocol::messages::{self, MessageEvent};
 
 const WAKER_TOKEN: Token = Token(usize::MAX);
-const GAMEPAD_HEARTBEAT: Duration = Duration::from_millis(16);
+const GAMEPAD_HEARTBEAT: Duration = Duration::from_millis(8);
 const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const PLAYOUT_MAX: Duration = Duration::from_millis(150);
 const PLAYOUT_STEP: Duration = Duration::from_millis(20);
