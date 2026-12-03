@@ -611,6 +611,7 @@ impl Renderer {
             dmabuf_order: VecDeque::new(),
             #[cfg(target_os = "linux")]
             pending_dmabuf: None,
+            #[cfg(target_os = "linux")]
             active_dmabuf: None,
             device,
             queue,

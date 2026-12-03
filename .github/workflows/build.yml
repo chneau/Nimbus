@@ -45,6 +45,10 @@ jobs:
         with:
           toolchain: 1.100.0
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.name }}
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libva-dev libdrm-dev nasm pkg-config
@@ -54,6 +58,13 @@ jobs:
         run: |
           choco install nasm -y
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Cache static FFmpeg
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: .deps/ffmpeg-linux-x64
+          key: ffmpeg-linux-x64-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
       - name: Build static FFmpeg
         if: runner.os == 'Linux'
