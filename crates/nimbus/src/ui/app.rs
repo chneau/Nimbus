@@ -724,12 +724,15 @@ impl App {
         let (video_tx, video_rx) = xcloud::stream::video_channel(VIDEO_QUEUE_CAPACITY);
         let (audio_tx, audio_rx) = bounded(64);
         let (events_tx, events_rx) = unbounded();
+        let (video_width, video_height) = self.settings.resolution.dimensions();
         let video = VideoPipeline::spawn(
             video_rx,
             self.shared.clone(),
             self.frame_notify.clone(),
             events_tx.clone(),
             self.settings.software_decode,
+            video_width,
+            video_height,
         );
         let audio =
             AudioPipeline::spawn(audio_rx, self.settings.audio_buffer_ms, events_tx.clone());

@@ -35,14 +35,14 @@ mod ffmpeg;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
 #[cfg(target_os = "windows")]
-mod win_openh264;
+mod win;
 
 #[cfg(target_os = "linux")]
 pub use ffmpeg::{DmaBufLease, VideoDecoder};
 #[cfg(target_os = "macos")]
 pub use videotoolbox::{PixelBuffer, VideoDecoder};
 #[cfg(target_os = "windows")]
-pub use win_openh264::VideoDecoder;
+pub use win::VideoDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelLayout {

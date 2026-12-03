@@ -78,6 +78,8 @@ impl VideoPipeline {
         notify: Sender<()>,
         events: Sender<StreamEvent>,
         software_decode: bool,
+        width: u32,
+        height: u32,
     ) -> Self {
         let mailbox = Arc::new(Mailbox::default());
         let stats = Arc::new(Mutex::new(DecodeStats::default()));
@@ -88,7 +90,15 @@ impl VideoPipeline {
                 .name("video-decode".into())
                 .spawn(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        video_thread(rx, shared, notify, mailbox, stats, software_decode)
+                        video_thread(
+                            rx,
+                            shared,
+                            notify,
+                            mailbox,
+                            stats,
+                            software_decode,
+                            (width, height),
+                        )
                     }));
                     if let Err(payload) = outcome {
                         let message = crate::diagnostics::panic_payload(&payload);
@@ -125,19 +135,24 @@ fn request_keyframe(shared: &Shared) {
     }
 }
 
-fn open_decoder(software: bool) -> Option<VideoDecoder> {
+fn open_decoder(software: bool, width: u32, height: u32) -> Option<VideoDecoder> {
     let opened = {
         #[cfg(target_os = "linux")]
         {
+            let _ = (width, height);
             if software {
                 VideoDecoder::new_software()
             } else {
                 VideoDecoder::new()
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
         {
-            let _ = software;
+            VideoDecoder::new(width, height, software)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (software, width, height);
             VideoDecoder::new()
         }
     };
@@ -157,9 +172,11 @@ fn video_thread(
     mailbox: Arc<Mailbox>,
     stats: Arc<Mutex<DecodeStats>>,
     software_decode: bool,
+    size: (u32, u32),
 ) {
+    let (width, height) = size;
     raise_priority();
-    let Some(mut dec) = open_decoder(software_decode) else {
+    let Some(mut dec) = open_decoder(software_decode, width, height) else {
         return;
     };
     stats.lock().backend = dec.backend();
@@ -183,7 +200,7 @@ fn video_thread(
                     && last_reset.is_none_or(|t| now.duration_since(t) >= STALL_RESET * 2)
                 {
                     tracing::warn!("video decoder stalled; resetting");
-                    let Some(next) = open_decoder(software_decode) else {
+                    let Some(next) = open_decoder(software_decode, width, height) else {
                         break;
                     };
                     dec = next;
