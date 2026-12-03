@@ -102,6 +102,13 @@ pub struct VideoReceiver {
     queue: Arc<VideoQueue>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPush {
+    Queued,
+    Dropped,
+    Closed,
+}
+
 pub fn video_channel(capacity: usize) -> (VideoSink, VideoReceiver) {
     let queue = Arc::new(VideoQueue {
         frames: Mutex::new(VecDeque::with_capacity(capacity)),
@@ -141,7 +148,15 @@ impl Drop for VideoSink {
 }
 
 impl VideoSink {
-    pub fn push(&self, mut frame: EncodedVideoFrame) -> bool {
+    pub fn push(&self, mut frame: EncodedVideoFrame) -> VideoPush {
+        if *self
+            .queue
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            return VideoPush::Closed;
+        }
         let mut frames = self
             .queue
             .frames
@@ -150,13 +165,20 @@ impl VideoSink {
         let dropped = frames.len() >= self.queue.capacity;
         if dropped {
             frames.pop_front();
-            if !frame.keyframe {
-                frame.needs_keyframe = true;
+            if let Some(next) = frames.front_mut() {
+                next.needs_keyframe = true;
             }
+        }
+        if dropped && frames.is_empty() && !frame.keyframe {
+            frame.needs_keyframe = true;
         }
         frames.push_back(frame);
         self.queue.ready.notify_one();
-        dropped
+        if dropped {
+            VideoPush::Dropped
+        } else {
+            VideoPush::Queued
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -173,6 +195,17 @@ impl VideoSink {
 
     pub fn capacity(&self) -> usize {
         self.queue.capacity
+    }
+}
+
+impl Drop for VideoReceiver {
+    fn drop(&mut self) {
+        *self
+            .queue
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
+        self.queue.ready.notify_all();
     }
 }
 

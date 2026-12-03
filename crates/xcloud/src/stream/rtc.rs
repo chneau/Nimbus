@@ -14,7 +14,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use super::{
     Command, EncodedAudioPacket, EncodedVideoFrame, NetworkStats, StreamEvent, StreamHandle,
-    StreamSinks,
+    StreamSinks, VideoPush,
 };
 use crate::error::{Error, Result};
 use crate::protocol::input::{
@@ -957,23 +957,31 @@ impl Driver {
         while let Some(queued) = self.playout.pop_due(now) {
             let frame = queued.frame;
             let keyframe = frame.keyframe;
-            if self.sinks.video.push(frame) {
-                self.stats.video_queue_full_events += 1;
-                self.stats.video_queue_stalls += 1;
-                self.note_video_queue_depth();
-                if !keyframe {
-                    self.keyframe_needed = true;
-                    self.waiting_for_clean_frame = true;
-                    self.keyframe_due = None;
+            match self.sinks.video.push(frame) {
+                VideoPush::Queued => self.note_video_queue_depth(),
+                VideoPush::Dropped => {
+                    self.stats.video_queue_full_events += 1;
+                    self.stats.video_queue_stalls += 1;
+                    self.note_video_queue_depth();
+                    if !keyframe {
+                        self.keyframe_needed = true;
+                        self.waiting_for_clean_frame = true;
+                        self.keyframe_due = None;
+                    }
+                    if self.request_keyframe(false) {
+                        self.stats.video_queue_keyframe_requests += 1;
+                    }
+                    tracing::warn!(
+                        queue = self.sinks.video.len(),
+                        capacity = self.sinks.video.capacity(),
+                        keyframe,
+                        "video queue full; dropped oldest frame"
+                    );
                 }
-                tracing::warn!(
-                    queue = self.sinks.video.len(),
-                    capacity = self.sinks.video.capacity(),
-                    keyframe,
-                    "video queue full; dropped oldest frame"
-                );
-            } else {
-                self.note_video_queue_depth();
+                VideoPush::Closed => {
+                    self.fail("The video pipeline stopped");
+                    break;
+                }
             }
         }
     }

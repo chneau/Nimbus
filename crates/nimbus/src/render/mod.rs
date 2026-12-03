@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, VecDeque};
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -70,6 +70,8 @@ struct VideoTextures {
 struct DmaBufKey {
     decoder_id: u64,
     buffer_id: u64,
+    fd_dev: u64,
+    fd_ino: u64,
     width: u32,
     height: u32,
     modifier: u64,
@@ -80,9 +82,19 @@ struct DmaBufKey {
 impl DmaBufKey {
     fn new(image: &DmaBufImage) -> Self {
         let planes = image.planes();
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        let (fd_dev, fd_ino) =
+            if unsafe { libc::fstat(image.fd().as_raw_fd(), stat.as_mut_ptr()) } == 0 {
+                let stat = unsafe { stat.assume_init() };
+                (stat.st_dev, stat.st_ino)
+            } else {
+                (0, 0)
+            };
         Self {
             decoder_id: image.decoder_id,
             buffer_id: image.buffer_id,
+            fd_dev,
+            fd_ino,
             width: image.width,
             height: image.height,
             modifier: image.modifier,
@@ -115,11 +127,18 @@ struct PendingDmaBuf {
     producer_sync: Option<OwnedFd>,
     consumer_release: OwnedFd,
     lease: Option<DmaBufLease>,
+    semaphores: Option<dmabuf::FrameSemaphores>,
 }
 
 #[cfg(target_os = "linux")]
-const IMPORT_STATE: wgpu::TextureUses =
-    wgpu::TextureUses::RESOURCE.union(wgpu::TextureUses::COPY_SRC);
+struct ActiveDmaBuf {
+    consumer_release: OwnedFd,
+    completion: Option<OwnedFd>,
+    lease: Option<DmaBufLease>,
+}
+
+#[cfg(target_os = "linux")]
+const IMPORT_STATE: wgpu::TextureUses = wgpu::TextureUses::UNINITIALIZED;
 #[cfg(target_os = "linux")]
 const DMABUF_CACHE_LIMIT: usize = 32;
 
@@ -132,6 +151,8 @@ pub struct Renderer {
     dmabuf_order: VecDeque<DmaBufKey>,
     #[cfg(target_os = "linux")]
     pending_dmabuf: Option<PendingDmaBuf>,
+    #[cfg(target_os = "linux")]
+    active_dmabuf: Option<ActiveDmaBuf>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
@@ -590,6 +611,7 @@ impl Renderer {
             dmabuf_order: VecDeque::new(),
             #[cfg(target_os = "linux")]
             pending_dmabuf: None,
+            active_dmabuf: None,
             device,
             queue,
             surface,
@@ -734,12 +756,32 @@ impl Renderer {
         (self.config.width, self.config.height)
     }
 
+    #[cfg(target_os = "linux")]
+    fn release_active_dmabuf(&mut self) {
+        if let Some(mut active) = self.active_dmabuf.take() {
+            if let Some(fence) = active.completion.take()
+                && let Err(error) = nimbus_media::video::attach_consumer_fence(
+                    active.consumer_release.as_fd(),
+                    fence,
+                )
+            {
+                tracing::warn!(%error, "DMA-BUF active release fence import failed");
+                nimbus_media::video::set_dmabuf_supported(false);
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            drop(active.lease.take());
+        }
+    }
+
     pub fn clear_video(&mut self) {
         self.video = None;
         self.fsr = None;
         #[cfg(target_os = "linux")]
         {
             self.pending_dmabuf = None;
+            self.release_active_dmabuf();
+            self.dmabuf_cache.clear();
+            self.dmabuf_order.clear();
         }
     }
 
@@ -827,6 +869,7 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     fn upload_dmabuf(&mut self, img: &DmaBufImage) -> bool {
+        self.release_active_dmabuf();
         let key = DmaBufKey::new(img);
         let (bind_group, new_texture) = match self.dmabuf_cache.get(&key) {
             Some(cached) => (cached.bind_group.clone(), None),
@@ -904,10 +947,19 @@ impl Renderer {
                 return false;
             }
         };
+        let Some(semaphores) = self
+            .interop
+            .as_ref()
+            .and_then(|interop| interop.frame_semaphores().ok())
+        else {
+            tracing::warn!("DMA-BUF semaphore creation failed");
+            return false;
+        };
         self.pending_dmabuf = Some(PendingDmaBuf {
             producer_sync: Some(producer_sync),
             consumer_release,
             lease: Some(lease),
+            semaphores: Some(semaphores),
         });
         self.video = Some(VideoTextures {
             width: img.width,
@@ -1077,7 +1129,11 @@ impl Renderer {
             FrameImage::PixelBuffer(_) => "zero-copy upload",
         };
         match &frame.image {
-            FrameImage::Cpu(img) => self.upload_cpu(img, frame.width, frame.height),
+            FrameImage::Cpu(img) => {
+                #[cfg(target_os = "linux")]
+                self.release_active_dmabuf();
+                self.upload_cpu(img, frame.width, frame.height)
+            }
             #[cfg(target_os = "linux")]
             FrameImage::DmaBuf(img) => {
                 if !self.upload_dmabuf(img) {
@@ -1486,23 +1542,24 @@ impl Renderer {
         #[cfg(target_os = "linux")]
         if let Some(pending) = pending_dmabuf.as_mut()
             && let Some(interop) = self.interop.as_ref()
+            && let Some(semaphores) = pending.semaphores.as_ref()
         {
             if let Some(producer) = pending.producer_sync.take() {
                 let fallback = producer.try_clone().ok();
-                let acquire_failed = match interop.import_acquire(producer) {
+                let acquire_failed = match interop.import_acquire(semaphores, producer) {
                     Ok(()) => false,
                     Err(error) => {
                         tracing::warn!(%error, "DMA-BUF acquire fence import failed");
                         true
                     }
                 };
-                if (acquire_failed || interop.stage_acquire(&self.queue).is_err())
+                if (acquire_failed || interop.stage_acquire(&self.queue, semaphores).is_err())
                     && let Some(fence) = fallback
                 {
                     let _ = nimbus_media::video::wait_sync_file(fence.as_fd());
                 }
             }
-            match interop.stage_completion(&self.queue) {
+            match interop.stage_completion(&self.queue, semaphores) {
                 Ok(()) => completion_ready = true,
                 Err(error) => {
                     tracing::warn!(%error, "DMA-BUF completion signal could not be staged");
@@ -1515,18 +1572,13 @@ impl Renderer {
         #[cfg(target_os = "linux")]
         if let Some(mut pending) = pending_dmabuf {
             let mut released = completion_ready;
+            let mut completion = None;
             if released {
-                if let Some(interop) = self.interop.as_ref() {
-                    match interop.export_completion() {
-                        Ok(fence) => {
-                            if let Err(error) = nimbus_media::video::attach_consumer_fence(
-                                pending.consumer_release.as_fd(),
-                                fence,
-                            ) {
-                                tracing::warn!(%error, "DMA-BUF release fence import failed");
-                                released = false;
-                            }
-                        }
+                if let Some(interop) = self.interop.as_ref()
+                    && let Some(semaphores) = pending.semaphores.as_ref()
+                {
+                    match interop.export_completion(semaphores) {
+                        Ok(fence) => completion = fence,
                         Err(error) => {
                             tracing::warn!(%error, "DMA-BUF completion fence export failed");
                             released = false;
@@ -1537,14 +1589,21 @@ impl Renderer {
                 }
             }
             let lease = pending.lease.take();
+            let semaphores = pending.semaphores.take();
             if released {
                 if let Some(lease) = lease {
-                    self.queue.on_submitted_work_done(move || drop(lease));
+                    self.active_dmabuf = Some(ActiveDmaBuf {
+                        consumer_release: pending.consumer_release,
+                        completion,
+                        lease: Some(lease),
+                    });
                 }
+                self.queue.on_submitted_work_done(move || drop(semaphores));
             } else {
                 nimbus_media::video::set_dmabuf_supported(false);
                 let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
                 drop(lease);
+                drop(semaphores);
             }
         }
         let presented = frame.is_some();

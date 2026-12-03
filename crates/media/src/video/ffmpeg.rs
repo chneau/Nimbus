@@ -12,6 +12,9 @@ use super::{
 use crate::MediaError;
 
 const DRM_FORMAT_NV12: u32 = 0x3231_564e;
+const DRM_FORMAT_R8: u32 = 0x2020_3852;
+const DRM_FORMAT_GR88: u32 = 0x3838_5247;
+const DRM_FORMAT_RG88: u32 = 0x3838_4752;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 static NEXT_DECODER_ID: AtomicU64 = AtomicU64::new(1);
@@ -27,9 +30,9 @@ fn nv12_layout(
     width: u32,
     height: u32,
 ) -> Result<Nv12Layout, String> {
-    if desc.nb_layers != 1 {
+    if desc.nb_layers < 1 || desc.nb_layers as usize > desc.layers.len() {
         return Err(format!(
-            "DRM NV12 frame has {} layers, expected 1",
+            "DRM NV12 frame has invalid layer count {}",
             desc.nb_layers
         ));
     }
@@ -42,45 +45,67 @@ fn nv12_layout(
     if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(format!("NV12 frame {width}x{height} has an odd dimension"));
     }
-    let layer = &desc.layers[0];
-    if layer.format != DRM_FORMAT_NV12 {
-        return Err(format!("DRM layer format 0x{:x} is not NV12", layer.format));
-    }
-    if layer.nb_planes != 2 {
-        return Err(format!(
-            "DRM NV12 layer has {} planes, expected 2",
-            layer.nb_planes
-        ));
-    }
-    let planes = &layer.planes[..2];
-    if planes[0].object_index != planes[1].object_index {
+    let (luma, chroma) = match desc.nb_layers as usize {
+        1 => {
+            let layer = &desc.layers[0];
+            if layer.format != DRM_FORMAT_NV12 {
+                return Err(format!("DRM layer format 0x{:x} is not NV12", layer.format));
+            }
+            if layer.nb_planes != 2 {
+                return Err(format!(
+                    "DRM NV12 layer has {} planes, expected 2",
+                    layer.nb_planes
+                ));
+            }
+            (&layer.planes[0], &layer.planes[1])
+        }
+        2 => {
+            let luma = &desc.layers[0];
+            let chroma = &desc.layers[1];
+            if luma.format != DRM_FORMAT_R8
+                || (chroma.format != DRM_FORMAT_GR88 && chroma.format != DRM_FORMAT_RG88)
+            {
+                return Err(format!(
+                    "DRM NV12 layers are 0x{:x}/0x{:x}, expected R8/GR88",
+                    luma.format, chroma.format
+                ));
+            }
+            if luma.nb_planes != 1 || chroma.nb_planes != 1 {
+                return Err("DRM separate NV12 layers must each have one plane".into());
+            }
+            (&luma.planes[0], &chroma.planes[0])
+        }
+        layers => {
+            return Err(format!(
+                "DRM NV12 frame has {layers} layers, expected 1 or 2"
+            ));
+        }
+    };
+    if luma.object_index != chroma.object_index {
         return Err("DRM NV12 planes live in separate memory objects".into());
     }
-    if planes[0].object_index < 0 || planes[0].object_index >= desc.nb_objects {
+    if luma.object_index < 0 || luma.object_index >= desc.nb_objects {
         return Err("DRM plane object index is invalid".into());
     }
-    let object_index = planes[0].object_index as usize;
+    let object_index = luma.object_index as usize;
     let object = &desc.objects[object_index];
     if object.format_modifier == DRM_FORMAT_MOD_INVALID {
         return Err("DRM plane modifier is invalid".into());
     }
-    for plane in planes {
+    for plane in [luma, chroma] {
         if plane.offset < 0 || plane.pitch <= 0 {
             return Err("DRM plane offset/pitch is invalid".into());
         }
     }
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
-    let luma_stride = planes[0].pitch as u64;
-    let chroma_stride = planes[1].pitch as u64;
+    let luma_stride = luma.pitch as u64;
+    let chroma_stride = chroma.pitch as u64;
     if luma_stride < width as u64 || chroma_stride < chroma_width as u64 * 2 {
         return Err("DRM plane pitch is smaller than its row".into());
     }
     let object_size = object.size as u64;
-    for (plane, plane_height) in [
-        (&planes[0], height as u64),
-        (&planes[1], chroma_height as u64),
-    ] {
+    for (plane, plane_height) in [(luma, height as u64), (chroma, chroma_height as u64)] {
         let end = plane.offset as u64 + plane.pitch as u64 * plane_height;
         if end > object_size {
             return Err("DRM plane exceeds its memory object".into());
@@ -91,13 +116,13 @@ fn nv12_layout(
         modifier: object.format_modifier,
         planes: [
             DmaBufPlane {
-                offset: planes[0].offset as u64,
-                stride: planes[0].pitch as u64,
+                offset: luma.offset as u64,
+                stride: luma_stride,
                 width,
                 height,
             },
             DmaBufPlane {
-                offset: planes[1].offset as u64,
+                offset: chroma.offset as u64,
                 stride: chroma_stride,
                 width: chroma_width,
                 height: chroma_height,

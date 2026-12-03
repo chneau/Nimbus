@@ -475,6 +475,13 @@ impl App {
     }
 
     pub fn sign_out(&mut self) {
+        if let Some(s) = self.stream.take() {
+            self.stop_active_stream(s);
+            let _ = self.main_tx.send(MainMsg::ShowCursor(true));
+            let _ = self.main_tx.send(MainMsg::SetFullscreen(false));
+            self.request_focus_reset = true;
+        }
+        self.recovery = None;
         self.reauth_target = None;
         self.cancel_login();
         self.backend_epoch = self.backend_epoch.wrapping_add(1);
@@ -935,6 +942,8 @@ impl App {
         self.recovery = None;
         let Some(s) = self.stream.take() else {
             if matches!(self.screen, Screen::Connecting(_)) {
+                let _ = self.main_tx.send(MainMsg::ShowCursor(true));
+                let _ = self.main_tx.send(MainMsg::SetFullscreen(false));
                 self.screen = Screen::Home;
                 self.request_focus_reset = true;
             }
@@ -942,9 +951,7 @@ impl App {
         };
         self.stop_active_stream(s);
         let _ = self.main_tx.send(MainMsg::ShowCursor(true));
-        if self.settings.fullscreen_on_stream {
-            let _ = self.main_tx.send(MainMsg::SetFullscreen(false));
-        }
+        let _ = self.main_tx.send(MainMsg::SetFullscreen(false));
         self.screen = Screen::Home;
         self.request_focus_reset = true;
         if let Some(r) = reason {
@@ -1109,9 +1116,13 @@ impl App {
         if matches!(self.update, UpdateState::Installing) {
             return;
         }
+        let connect_timeout = match self.stream.as_ref().map(|s| &s.target) {
+            Some(StreamTarget::Cloud { .. }) => Duration::from_secs(30 * 60),
+            _ => CONNECT_TIMEOUT,
+        };
         if let Screen::Connecting(c) = &self.screen
             && self.stream.is_some()
-            && c.started.elapsed() > CONNECT_TIMEOUT
+            && c.started.elapsed() > connect_timeout
         {
             self.fail_stream(StreamFailure {
                 message: "Connecting timed out. The console may be asleep or unreachable.".into(),
@@ -1254,6 +1265,9 @@ impl App {
 
     pub fn toggle_menu(&mut self) {
         if let Some(s) = self.stream.as_mut() {
+            if s.dialog.is_some() {
+                return;
+            }
             s.menu_open = !s.menu_open;
             s.settings_open = false;
             s.confirm_disconnect = false;

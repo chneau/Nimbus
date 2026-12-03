@@ -366,7 +366,23 @@ impl Auth {
             ])
             .send()
             .await?;
-        let t: OAuthTokenResponse = check(resp).await?.json().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let error = serde_json::from_str::<OAuthErrorResponse>(&body)
+                .map(|error| error.error)
+                .unwrap_or_default();
+            if error == "invalid_grant" || error == "interaction_required" {
+                return Err(Error::ReauthRequired(
+                    "Your Microsoft sign-in expired. Sign in again.".into(),
+                ));
+            }
+            return Err(Error::Http {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let t: OAuthTokenResponse = resp.json().await?;
         Ok(t.access_token)
     }
 }

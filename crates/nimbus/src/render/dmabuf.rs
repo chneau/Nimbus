@@ -57,8 +57,31 @@ pub struct DmaBufImporter {
     device: ash::Device,
     memory_fd: ash::khr::external_memory_fd::Device,
     semaphore_fd: ash::khr::external_semaphore_fd::Device,
+}
+
+pub struct FrameSemaphores {
+    device: ash::Device,
     acquire: vk::Semaphore,
     completion: vk::Semaphore,
+}
+
+impl FrameSemaphores {
+    pub fn acquire(&self) -> vk::Semaphore {
+        self.acquire
+    }
+
+    pub fn completion(&self) -> vk::Semaphore {
+        self.completion
+    }
+}
+
+impl Drop for FrameSemaphores {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_semaphore(self.acquire, None);
+            self.device.destroy_semaphore(self.completion, None);
+        }
+    }
 }
 
 impl DmaBufImporter {
@@ -94,28 +117,34 @@ impl DmaBufImporter {
         }
         let memory_fd = ash::khr::external_memory_fd::Device::new(&instance, &device_raw);
         let semaphore_fd = ash::khr::external_semaphore_fd::Device::new(&instance, &device_raw);
+        Ok(Some(Self {
+            device: device_raw,
+            memory_fd,
+            semaphore_fd,
+        }))
+    }
+
+    pub fn frame_semaphores(&self) -> Result<FrameSemaphores> {
         let acquire = unsafe {
-            device_raw
+            self.device
                 .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
                 .context("vkCreateSemaphore(acquire)")?
         };
         let mut export = vk::ExportSemaphoreCreateInfo::default()
             .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         let create = vk::SemaphoreCreateInfo::default().push_next(&mut export);
-        let completion = match unsafe { device_raw.create_semaphore(&create, None) } {
+        let completion = match unsafe { self.device.create_semaphore(&create, None) } {
             Ok(semaphore) => semaphore,
             Err(error) => {
-                unsafe { device_raw.destroy_semaphore(acquire, None) };
+                unsafe { self.device.destroy_semaphore(acquire, None) };
                 return Err(anyhow::Error::from(error).context("vkCreateSemaphore(completion)"));
             }
         };
-        Ok(Some(Self {
-            device: device_raw,
-            memory_fd,
-            semaphore_fd,
+        Ok(FrameSemaphores {
+            device: self.device.clone(),
             acquire,
             completion,
-        }))
+        })
     }
 
     pub fn import_texture(
@@ -231,10 +260,10 @@ impl DmaBufImporter {
         })
     }
 
-    pub fn import_acquire(&self, fence: OwnedFd) -> Result<()> {
+    pub fn import_acquire(&self, semaphores: &FrameSemaphores, fence: OwnedFd) -> Result<()> {
         let raw_fd = fence.into_raw_fd();
         let info = vk::ImportSemaphoreFdInfoKHR::default()
-            .semaphore(self.acquire)
+            .semaphore(semaphores.acquire())
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
             .flags(vk::SemaphoreImportFlags::TEMPORARY)
             .fd(raw_fd);
@@ -247,30 +276,38 @@ impl DmaBufImporter {
         }
     }
 
-    pub fn stage_acquire(&self, queue: &wgpu::Queue) -> Result<()> {
+    pub fn stage_acquire(&self, queue: &wgpu::Queue, semaphores: &FrameSemaphores) -> Result<()> {
         let hal_queue =
             unsafe { queue.as_hal::<hal::api::Vulkan>() }.context("Vulkan queue unavailable")?;
-        hal_queue.add_wait_semaphore(self.acquire, None, vk::PipelineStageFlags::ALL_COMMANDS);
+        hal_queue.add_wait_semaphore(
+            semaphores.acquire(),
+            None,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+        );
         Ok(())
     }
 
-    pub fn stage_completion(&self, queue: &wgpu::Queue) -> Result<()> {
+    pub fn stage_completion(
+        &self,
+        queue: &wgpu::Queue,
+        semaphores: &FrameSemaphores,
+    ) -> Result<()> {
         let hal_queue =
             unsafe { queue.as_hal::<hal::api::Vulkan>() }.context("Vulkan queue unavailable")?;
-        hal_queue.add_signal_semaphore(self.completion, None);
+        hal_queue.add_signal_semaphore(semaphores.completion(), None);
         Ok(())
     }
 
-    pub fn export_completion(&self) -> Result<OwnedFd> {
+    pub fn export_completion(&self, semaphores: &FrameSemaphores) -> Result<Option<OwnedFd>> {
         let info = vk::SemaphoreGetFdInfoKHR::default()
-            .semaphore(self.completion)
+            .semaphore(semaphores.completion())
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         let raw_fd =
             unsafe { self.semaphore_fd.get_semaphore_fd(&info) }.context("vkGetSemaphoreFdKHR")?;
         if raw_fd < 0 {
-            bail!("Vulkan returned no completion sync file");
+            return Ok(None);
         }
-        Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(raw_fd) }))
     }
 }
 
@@ -278,8 +315,6 @@ impl Drop for DmaBufImporter {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device.destroy_semaphore(self.acquire, None);
-            self.device.destroy_semaphore(self.completion, None);
         }
     }
 }

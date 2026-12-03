@@ -61,10 +61,14 @@ struct ApiAsset {
     size: u64,
 }
 
-fn deck_number(tag: &str) -> Option<u64> {
-    let (_, suffix) = tag.split_once("-deck.")?;
+fn deck_number(tag: &str) -> Option<(u64, u64, u64, u64)> {
+    let (version, suffix) = tag.trim_start_matches('v').split_once("-deck.")?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
     let digits: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    Some((major, minor, patch, digits.parse().ok()?))
 }
 
 fn request_error(error: reqwest::Error) -> String {
@@ -120,8 +124,8 @@ pub async fn check(http: &reqwest::Client) -> Result<Option<Release>, String> {
         .json()
         .await
         .map_err(|e| format!("GitHub response could not be read: {e}"))?;
-    let current = deck_number(BUILD_TAG).unwrap_or(0);
-    let mut latest: Option<(u64, ApiRelease)> = None;
+    let current = deck_number(BUILD_TAG).unwrap_or((0, 0, 0, 0));
+    let mut latest: Option<((u64, u64, u64, u64), ApiRelease)> = None;
     for release in releases {
         if release.draft || release.prerelease {
             continue;
