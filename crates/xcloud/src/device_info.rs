@@ -10,22 +10,29 @@ pub enum Resolution {
     #[serde(rename = "1080p-hq")]
     #[default]
     P1080Hq,
+    #[serde(rename = "720p-hq")]
+    P720Hq,
 }
 
 impl Resolution {
-    pub const ALL: [Resolution; 3] = [Resolution::P720, Resolution::P1080, Resolution::P1080Hq];
+    pub const ALL: [Resolution; 4] = [
+        Resolution::P720,
+        Resolution::P720Hq,
+        Resolution::P1080,
+        Resolution::P1080Hq,
+    ];
 
     pub fn os_name(self) -> &'static str {
         match self {
             Resolution::P720 => "android",
             Resolution::P1080 => "windows",
-            Resolution::P1080Hq => "tizen",
+            Resolution::P1080Hq | Resolution::P720Hq => "tizen",
         }
     }
 
     pub fn dimensions(self) -> (u32, u32) {
         match self {
-            Resolution::P720 => (1280, 720),
+            Resolution::P720 | Resolution::P720Hq => (1280, 720),
             Resolution::P1080 | Resolution::P1080Hq => (1920, 1080),
         }
     }
@@ -33,6 +40,7 @@ impl Resolution {
     pub fn label(self) -> &'static str {
         match self {
             Resolution::P720 => "720p",
+            Resolution::P720Hq => "720p (high bitrate)",
             Resolution::P1080 => "1080p",
             Resolution::P1080Hq => "1080p (high bitrate)",
         }
