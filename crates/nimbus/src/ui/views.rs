@@ -1,3 +1,4 @@
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -868,6 +869,44 @@ fn dropdown<T: PartialEq + Copy>(
     changed
 }
 
+fn slider_u32(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut u32,
+    range: RangeInclusive<u32>,
+    step: u32,
+    suffix: &str,
+    tooltip: &str,
+) -> bool {
+    let width = (ui.available_width() - 250.0).clamp(180.0, 420.0);
+    let response = ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(220.0, 36.0), Sense::hover());
+        ui.painter().text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(17.0),
+            Color32::from_gray(200),
+        );
+        let slider = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = (width - 72.0).max(80.0);
+                ui.add(
+                    egui::Slider::new(value, range)
+                        .step_by(step as f64)
+                        .suffix(suffix)
+                        .trailing_fill(true),
+                )
+            })
+            .inner;
+        let slider = slider.on_hover_text(tooltip);
+        focus_scroll(ui, &slider);
+        slider.changed()
+    });
+    record_settings_row(ui, response.response.rect);
+    response.inner
+}
+
 struct SettingsUi {
     settings: Settings,
     regions: Vec<String>,
@@ -989,18 +1028,16 @@ impl SettingsUi {
                 .map(|c| (*c, c.label()))
                 .collect();
             self.changed |= choice(ui, "H.264 profile", &mut self.settings.codec, &codecs);
-            self.changed |= dropdown(
+            self.changed |= slider_u32(
                 ui,
                 "Max bitrate",
                 &mut self.settings.max_bitrate_mbps,
-                &[
-                    (0, "Unlimited"),
-                    (40, "40 Mbps"),
-                    (25, "25 Mbps"),
-                    (15, "15 Mbps"),
-                    (8, "8 Mbps"),
-                ],
+                0..=200,
+                5,
+                " Mbps",
+                "0 uses the server default. Higher values improve detail but need stable Wi-Fi.",
             );
+            ui.label(RichText::new("0 Mbps leaves the bitrate to the server.").color(TEXT_DIM));
         });
     }
 
@@ -1023,18 +1060,14 @@ impl SettingsUi {
             let presents: Vec<(PresentPref, &str)> =
                 PresentPref::ALL.iter().map(|p| (*p, p.label())).collect();
             self.changed |= choice(ui, "Presentation", &mut self.settings.present, &presents);
-            self.changed |= dropdown(
+            self.changed |= slider_u32(
                 ui,
                 "Playout buffer",
                 &mut self.settings.playout_ms,
-                &[
-                    (0, "Off"),
-                    (30, "30 ms"),
-                    (50, "50 ms"),
-                    (80, "80 ms"),
-                    (120, "120 ms"),
-                    (150, "150 ms"),
-                ],
+                0..=150,
+                5,
+                " ms",
+                "Reorder buffer before decode: lower is snappier, higher hides network jitter.",
             );
             self.changed |= dropdown(
                 ui,
@@ -1054,19 +1087,14 @@ impl SettingsUi {
                 );
             }
             let mut sharp = (self.settings.sharpness * 100.0).round() as u32;
-            if dropdown(
+            if slider_u32(
                 ui,
                 "Sharpening",
                 &mut sharp,
-                &[
-                    (0, "Off"),
-                    (20, "Low"),
-                    (25, "25%"),
-                    (35, "Medium"),
-                    (45, "45%"),
-                    (60, "High"),
-                    (90, "Max"),
-                ],
+                0..=100,
+                5,
+                "%",
+                "RCAS sharpening strength. Subtle values avoid halos.",
             ) {
                 self.settings.sharpness = sharp as f32 / 100.0;
                 self.changed = true;
@@ -1083,20 +1111,26 @@ impl SettingsUi {
                 .color(TEXT_DIM),
             );
             let mut dz = (self.settings.deadzone * 100.0).round() as u32;
-            if dropdown(
+            if slider_u32(
                 ui,
                 "Stick deadzone",
                 &mut dz,
-                &[(0, "0%"), (5, "5%"), (8, "8%"), (12, "12%"), (18, "18%")],
+                0..=50,
+                1,
+                "%",
+                "Ignore tiny stick movements so the controller rests at center.",
             ) {
                 self.settings.deadzone = dz as f32 / 100.0;
                 self.changed = true;
             }
-            self.changed |= dropdown(
+            self.changed |= slider_u32(
                 ui,
                 "Audio buffer",
                 &mut self.settings.audio_buffer_ms,
-                &[(20, "20 ms"), (40, "40 ms"), (60, "60 ms"), (100, "100 ms")],
+                10..=200,
+                5,
+                " ms",
+                "Larger buffers survive jitter better but delay audio.",
             );
         });
     }
