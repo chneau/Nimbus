@@ -69,10 +69,21 @@ jobs:
       - name: Build Nimbus
         run: cargo build --release -p nimbus
 
+      - name: Build hardware decode probe
+        if: runner.os == 'Windows'
+        run: cargo build --release -p nimbus-media --example mf_probe
+
       - uses: actions/upload-artifact@v4
         with:
           name: nimbus-${{ matrix.artifact }}
           path: ${{ matrix.path }}
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: nimbus-hw-probe
+          path: target/release/examples/mf_probe.exe
           if-no-files-found: error
 
   release:
