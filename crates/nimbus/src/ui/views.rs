@@ -1846,10 +1846,9 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                     .corner_radius(18.0)
                     .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
+                        let menu_height = (screen.height() * 0.9).max(320.0);
                         ui.set_max_width(menu_width);
-                        if screen.height() < 760.0 {
-                            ui.set_min_height((screen.height() - 64.0).max(260.0));
-                        }
+                        ui.set_max_height(menu_height);
                         ui.spacing_mut().item_spacing.y = 6.0;
                         let mut menu_body = |ui: &mut Ui| {
                             ui.vertical_centered(|ui| {
@@ -1951,19 +1950,13 @@ fn streaming(app: &mut App, ui: &mut Ui) {
                             }
                         });
                         };
-                        let menu_scroll = egui::ScrollArea::vertical()
-                            .max_height((screen.height() - 64.0).max(260.0))
-                            .auto_shrink([true, true])
+                        egui::ScrollArea::vertical()
+                            .max_height(menu_height - 40.0)
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
                             .show(ui, |ui| menu_body(ui));
-                        let bottom = screen.bottom() - 28.0;
-                        let mask = 172.0 / ui.pixels_per_point();
-                        mask_scroll_edges_at(
-                            ui,
-                            &menu_scroll,
-                            Color32::from_rgb(24, 27, 26),
-                            bottom,
-                            mask,
-                        );
                     });
             });
     }
