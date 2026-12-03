@@ -130,7 +130,9 @@ pub async fn check(http: &reqwest::Client) -> Result<Option<Release>, String> {
         if release.draft || release.prerelease {
             continue;
         }
-        let Some(number) = deck_number(&release.tag_name) else {
+        let Some(number) = deck_number(&release.tag_name)
+            .or_else(|| release.name.as_deref().and_then(deck_number))
+        else {
             continue;
         };
         if latest.as_ref().is_none_or(|(best, _)| number > *best) {
